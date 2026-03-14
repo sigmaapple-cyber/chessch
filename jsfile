@@ -1,0 +1,3265 @@
+// ==UserScript==
+// @name          APEX Chess Engine v13 — Chess.com + Lichess
+// @namespace     http://tampermonkey.net/
+// @version       13.0.0
+// @description   SF18 Cloud · SF17 Cloud · Lichess DB · SF10 Local — Eval Graph, Brilliant/Blunder, MultiPV, 160+ Openings, Auto-Play, PGN, Adaptive Depth
+// @author        APEX Engine v13
+// @license       MIT
+// @match         https://www.chess.com/play/*
+// @match         https://www.chess.com/game/*
+// @match         https://www.chess.com/puzzles/*
+// @match         https://www.chess.com/daily
+// @match         https://lichess.org/*
+// @connect       chess-api.com
+// @connect       stockfish.online
+// @connect       lichess.org
+// @grant         GM_getResourceText
+// @grant         GM_getValue
+// @grant         GM_setValue
+// @grant         GM_xmlhttpRequest
+// @grant         unsafeWindow
+// @resource      stockfish10 https://cdnjs.cloudflare.com/ajax/libs/stockfish.js/10.0.2/stockfish.js
+// @run-at        document-start
+// ==/UserScript==
+
+(function () {
+    "use strict";
+
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  §0  WEBSOCKET PROXY  (must run at document-start before Lichess JS)
+    //  Intercepts the Lichess game WebSocket to:
+    //    a) Get reliable FEN and turn info from server messages
+    //    b) Send moves directly to server (no UI/pointer events needed)
+    // ═══════════════════════════════════════════════════════════════════
+
+    // These are module-level so LichessAdapter can access them
+    let _lichessWS       = null;   // captured game WebSocket
+    let _lichessWS_URL   = "";
+    let _wsLatestFEN     = null;   // FEN from last server move message
+    let _wsMyColor       = null;   // "white" | "black" from server
+    let _wsIsMyTurn      = false;  // server-confirmed turn flag
+    let _wsGameId        = null;
+    let _wsSetupDone     = false;
+
+    function _setupWSProxy() {
+        if (_wsSetupDone) return;
+        _wsSetupDone = true;
+        const UW = (typeof unsafeWindow !== "undefined") ? unsafeWindow : window;
+        if (!UW.WebSocket) return;
+        const OrigWS = UW.WebSocket;
+        UW.WebSocket = new Proxy(OrigWS, {
+            construct(target, args) {
+                const ws = new target(...args);
+                const url = (typeof args[0] === "string") ? args[0] : String(args[0]);
+                // Capture only Lichess game sockets
+                // URLs look like: wss://socket5.lichess.org/play/GAMEID/v6?sri=...
+                if (url.includes("lichess") && (
+                    url.includes("/play/") || url.includes("/round/") ||
+                    url.includes("/watch/") || url.includes("socket")
+                )) {
+                    _lichessWS     = ws;
+                    _lichessWS_URL = url;
+                    // Extract game ID: /play/GAMEID/v6  or  /round/GAMEID/v6
+                    const m = url.match(/\/(play|round)\/([a-zA-Z0-9]{8})\//);
+                    if (m) _wsGameId = m[2];
+
+                    ws.addEventListener("message", (evt) => {
+                        try {
+                            const msg = JSON.parse(evt.data);
+                            // ── a) Get our color from game full state ────────────
+                            if (msg.t === "full" && msg.d) {
+                                const d = msg.d;
+                                _wsMyColor = d.player?.color || null;
+                                // Set initial turn: game.turns is half-moves played
+                                if (_wsMyColor && d.game?.turns !== undefined) {
+                                    const turnColor = d.game.turns % 2 === 0 ? "white" : "black";
+                                    _wsIsMyTurn = (turnColor === _wsMyColor);
+                                }
+                                // Correspondence: check if it's our move
+                                if (d.correspondence && _wsMyColor) {
+                                    // "in" = seconds left for the current player
+                                    // Lichess sends whose turn it is via the move list length
+                                }
+                            }
+                            // ── b) Crowd info ─────────────────────────────────
+                            if (msg.t === "crowd" && msg.d) { /* ignore */ }
+
+                            // "resync" — full game state resent
+                            if ((msg.t === "resync" || msg.t === "reload") && msg.d) {
+                                // Treat like full
+                                _wsMyColor = msg.d.player?.color || _wsMyColor;
+                            }
+
+                            // Lichess "end" message — game over, stop auto-moving
+                            if (msg.t === "endData" || msg.t === "end") {
+                                _wsIsMyTurn = false;
+                            }
+
+                            // "ack" — server acknowledged our move
+                            if (msg.t === "ack") { /* move was accepted */ }
+                            // ── c) Move event — opponent just moved ──────────────
+                            // msg.t === "move" from server means a move was made
+                            // msg.d.fen = position after move
+                            // msg.d.ply = total half-moves played
+                            if (msg.t === "move" && msg.d) {
+                                const d = msg.d;
+                                if (d.fen) _wsLatestFEN = d.fen;
+                                if (d.ply !== undefined && _wsMyColor) {
+                                    // White moves on ply 1,3,5... (odd ply = black just moved → white's turn)
+                                    // After ply N, it's color's turn:
+                                    //   ply even → white to move next
+                                    //   ply odd  → black to move next
+                                    const turnColor = d.ply % 2 === 0 ? "white" : "black";
+                                    _wsIsMyTurn = (turnColor === _wsMyColor);
+                                }
+                            }
+                            // ── d) Game start ─────────────────────────────────────
+                            if (msg.t === "move" && msg.d && msg.d.ply === 0) {
+                                // First move, white goes first
+                                _wsIsMyTurn = (_wsMyColor === "white");
+                            }
+                        } catch(e) {}
+                    });
+                }
+                return ws;
+            }
+        });
+    }
+
+    // Call immediately — this runs at document-start before any page scripts
+    _setupWSProxy();
+
+    function _sendMoveWS(uciMove) {
+        if (!_lichessWS || _lichessWS.readyState !== 1 /* OPEN */) return false;
+        const payload = {
+            t: "move",
+            d: {
+                u: uciMove,
+                b: 0,
+                lag: Math.round(50 + Math.random() * 150)
+            }
+        };
+        try {
+            _lichessWS.send(JSON.stringify(payload));
+            // WS move was sent — server will echo back a "move" message
+            // which updates _wsIsMyTurn=false automatically
+            return true;
+        } catch(e) {
+            _lichessWS = null; // mark as dead so next call uses DOM fallback
+            return false;
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  §1  SITE DETECTION
+    // ═══════════════════════════════════════════════════════════════════
+
+    const SITE = window.location.hostname.includes("lichess.org") ? "lichess" : "chesscom";
+    const UW   = (typeof unsafeWindow !== "undefined") ? unsafeWindow : window;
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  §2  CONSTANTS
+    // ═══════════════════════════════════════════════════════════════════
+
+    const VERSION  = "13.0.0";
+    const LOOP_MS  = 60;
+
+    const PIECE_IMGS = {
+        p:"https://upload.wikimedia.org/wikipedia/commons/c/c7/Chess_pdt45.svg",
+        r:"https://upload.wikimedia.org/wikipedia/commons/f/ff/Chess_rdt45.svg",
+        n:"https://upload.wikimedia.org/wikipedia/commons/e/ef/Chess_ndt45.svg",
+        b:"https://upload.wikimedia.org/wikipedia/commons/9/98/Chess_bdt45.svg",
+        q:"https://upload.wikimedia.org/wikipedia/commons/4/47/Chess_qdt45.svg",
+        k:"https://upload.wikimedia.org/wikipedia/commons/f/f0/Chess_kdt45.svg",
+        P:"https://upload.wikimedia.org/wikipedia/commons/4/45/Chess_plt45.svg",
+        R:"https://upload.wikimedia.org/wikipedia/commons/7/72/Chess_rlt45.svg",
+        N:"https://upload.wikimedia.org/wikipedia/commons/7/70/Chess_nlt45.svg",
+        B:"https://upload.wikimedia.org/wikipedia/commons/b/b1/Chess_blt45.svg",
+        Q:"https://upload.wikimedia.org/wikipedia/commons/1/15/Chess_qlt45.svg",
+        K:"https://upload.wikimedia.org/wikipedia/commons/4/42/Chess_klt45.svg",
+    };
+
+    const PIECE_VALUES = { p:100, n:320, b:330, r:500, q:900, k:0,
+                           P:100, N:320, B:330, R:500, Q:900, K:0 };
+
+    // Engine endpoints
+    const ENGINES = {
+        auto:    { label: "⚡ Auto-Cascade",         maxDepth: 18, icon: "⚡" },
+        sf18:    { label: "☁️ SF18 Cloud (chess-api)", maxDepth: 18, icon: "☁️" },
+        sf17:    { label: "☁️ SF17 Cloud (sf.online)", maxDepth: 15, icon: "🌤" },
+        lichess: { label: "🗄️ Lichess DB (instant)",   maxDepth: 99, icon: "🗄" },
+        local:   { label: "⚙️ SF10 Local (WASM)",      maxDepth: 25, icon: "⚙" },
+    };
+
+    // Engine health status: "ok" | "warn" | "down" | "unknown"
+    const engineHealth = { sf18:"unknown", sf17:"unknown", lichess:"unknown", local:"unknown" };
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  §3  OPENING BOOK  (160 lines)
+    // ═══════════════════════════════════════════════════════════════════
+
+    const OPENINGS = {
+        // ── Flank/Irregular ──────────────────────────────────────────────────
+        "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR":"King's Pawn (1.e4)",
+        "rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR":"Queen's Pawn (1.d4)",
+        "rnbqkbnr/pppppppp/8/8/2P5/8/PP1PPPPP/RNBQKBNR":"English Opening (1.c4)",
+        "rnbqkbnr/pppppppp/8/8/8/5N2/PPPPPPPP/RNBQKB1R":"Réti Opening (1.Nf3)",
+        "rnbqkbnr/pppppppp/8/8/5P2/8/PPPPP1PP/RNBQKBNR":"Bird's Opening (1.f4)",
+        "rnbqkbnr/pppppppp/8/8/1P6/8/P1PPPPPP/RNBQKBNR":"Larsen's Opening (1.b3)",
+        "rnbqkbnr/pppppppp/8/8/6P1/8/PPPPPP1P/RNBQKBNR":"Grob's Attack (1.g4)",
+        "rnbqkbnr/pppppppp/8/8/8/2P5/PP1PPPPP/RNBQKBNR":"Saragossa Opening (1.c3)",
+        "rnbqkbnr/pppppppp/8/8/8/P7/1PPPPPPP/RNBQKBNR":"Anderssen's Opening (1.a3)",
+        // ── Open Games ────────────────────────────────────────────────────────
+        "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR":"Open Game (1...e5)",
+        "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R":"King's Knight (2.Nf3)",
+        "r1bqkbnr/pppp1ppp/2n5/1B2p3/4P3/5N2/PPPP1PPP/RNBQK2R":"Ruy López (3.Bb5)",
+        "r1bqkb1r/pppp1ppp/2n2n2/1B2p3/4P3/5N2/PPPP1PPP/RNBQK2R":"Ruy López (3...Nf6)",
+        "r1bqkbnr/1ppp1ppp/p1n5/1B2p3/4P3/5N2/PPPP1PPP/RNBQK2R":"Ruy López — Morphy Defence",
+        "r1bqkb1r/1ppp1ppp/p1n2n2/4p3/B3P3/5N2/PPPP1PPP/RNBQK2R":"Ruy López — Open Variation",
+        "r1bqkb1r/1ppp1ppp/p1n2n2/4p3/B3P3/2N2N2/PPPP1PPP/R1BQK2R":"Ruy López — Open (5.Nc3)",
+        "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R":"Italian Game (3.Bc4)",
+        "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R":"Two Knights Defence",
+        "r1bqk1nr/pppp1ppp/2n5/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R":"Giuoco Piano",
+        "r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/3P1N2/PPP2PPP/RNBQK2R":"Giuoco Piano — Classical",
+        "r1bqkb1r/pppp1ppp/2n5/8/3Pp3/5N2/PPP2PPP/RNBQKB1R":"Scotch Game (4.Nxd4)",
+        "r1bqkbnr/pppp1ppp/2n5/4p3/3PP3/5N2/PPP2PPP/RNBQKB1R":"Scotch Game (3.d4)",
+        "r1bqkb1r/pppp1ppp/2n2n2/4p3/3PP3/5N2/PPP2PPP/RNBQKB1R":"Scotch — Four Knights",
+        "rnbqkbnr/pppp1ppp/8/4p3/4PP2/8/PPPP2PP/RNBQKBNR":"King's Gambit (2.f4)",
+        "rnbqkbnr/pppp1ppp/8/8/4Pp2/8/PPPP2PP/RNBQKBNR":"King's Gambit Accepted",
+        "rnbqkb1r/pppp1ppp/4pn2/8/3PP3/8/PPP2PPP/RNBQKBNR":"King's Gambit Declined",
+        "rnbqkbnr/ppp2ppp/3p4/4p3/3PP3/5N2/PPP2PPP/RNBQKB1R":"Philidor Defence",
+        "rnbqkb1r/pppp1ppp/5n2/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R":"Petrov's Defence",
+        "r1bqkb1r/pppp1ppp/2n2n2/4p3/4P3/2N2N2/PPPP1PPP/R1BQKB1R":"Four Knights — Symmetrical",
+        "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R":"Two Knights / Italian",
+        "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R":"Italian — Bc4 vs Nc6",
+        "r1bqkbnr/pppp1ppp/2n5/1B2p3/4P3/2N2N2/PPPP1PPP/R1BQK2R":"Ruy López — Three Knights",
+        // ── Sicilian ──────────────────────────────────────────────────────────
+        "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR":"Sicilian Defence (1...c5)",
+        "rnbqkbnr/pp1ppppp/8/2p5/4P3/5N2/PPPP1PPP/RNBQKB1R":"Sicilian (2.Nf3)",
+        "rnbqkbnr/pp2pppp/3p4/2p5/3PP3/5N2/PPP2PPP/RNBQKB1R":"Sicilian — Classical",
+        "rnbqkb1r/pp2pppp/3p1n2/2p5/3PP3/2N2N2/PPP2PPP/R1BQKB1R":"Sicilian — Najdorf Setup",
+        "rnbqkb1r/1p2pppp/p2p1n2/2p5/3PP3/2N2N2/PPP2PPP/R1BQKB1R":"Sicilian Najdorf (6...a6)",
+        "r1bqkb1r/pp1ppp1p/2n3p1/2p5/4P3/5N2/PPPP1PPP/RNBQKB1R":"Sicilian Dragon Setup",
+        "r1bqkbnr/pp1ppp1p/2n3p1/2p5/3PP3/2N2N2/PPP2PPP/R1BQKB1R":"Sicilian Dragon (3.d4)",
+        "rnbqkbnr/pp1p1ppp/4p3/2p5/4P3/5N2/PPPP1PPP/RNBQKB1R":"Sicilian Kan",
+        "rnbqkb1r/pp1ppppp/5n2/2p5/4P3/5N2/PPPP1PPP/RNBQKB1R":"Sicilian — Nimzowitsch",
+        "r1bqkbnr/pppppppp/2n5/8/4P3/8/PPPP1PPP/RNBQKBNR":"Sicilian — 1...Nc6",
+        "rnbqkbnr/pp1ppppp/8/2p5/4P3/2N5/PPPP1PPP/R1BQKBNR":"Sicilian — 2.Nc3",
+        "rnbqkbnr/pp1ppppp/8/2p5/1P2P3/8/P1PP1PPP/RNBQKBNR":"Sicilian — Wing Gambit",
+        "rnbqkbnr/pp1ppppp/8/2pP4/8/8/PPPP1PPP/RNBQKBNR":"Sicilian — Alapin (2.c3)",
+        "rnbqkb1r/pp1ppppp/5n2/2p5/2P1P3/8/PP1P1PPP/RNBQKBNR":"Sicilian — Grand Prix",
+        // ── French ────────────────────────────────────────────────────────────
+        "rnbqkbnr/pppp1ppp/4p3/8/4P3/8/PPPP1PPP/RNBQKBNR":"French Defence (1...e6)",
+        "rnbqkbnr/ppp2ppp/4p3/3p4/3PP3/8/PPP2PPP/RNBQKBNR":"French (2...d5 3.d4)",
+        "rnbqkbnr/ppp2ppp/4p3/3p4/3PP3/2N5/PPP2PPP/R1BQKBNR":"French Classical (3.Nc3)",
+        "rnbqkbnr/ppp2ppp/4p3/3p4/3PP3/8/PPPN1PPP/R1BQKBNR":"French Tarrasch (3.Nd2)",
+        "rnbqkb1r/ppp2ppp/4pn2/3p4/3PP3/2N5/PPP2PPP/R1BQKBNR":"French — MacCutcheon",
+        "rnbqkb1r/ppp2ppp/4pn2/3p4/3PP3/8/PPPN1PPP/R1BQKBNR":"French — Tarrasch (3...Nf6)",
+        "rnbqkbnr/ppp2ppp/4p3/3pP3/3P4/8/PPP2PPP/RNBQKBNR":"French — Advance (3.e5)",
+        "rnbqkbnr/ppp2ppp/4p3/3p4/3PP3/2N2N2/PPP2PPP/R1BQKB1R":"French — Two Knights",
+        // ── Caro-Kann ─────────────────────────────────────────────────────────
+        "rnbqkbnr/pp1ppppp/2p5/8/4P3/8/PPPP1PPP/RNBQKBNR":"Caro-Kann Defence (1...c6)",
+        "rnbqkbnr/pp1ppppp/2p5/8/3PP3/8/PPP2PPP/RNBQKBNR":"Caro-Kann (2.d4)",
+        "rnbqkbnr/pp1ppppp/2p5/8/3PP3/2N5/PPP2PPP/R1BQKBNR":"Caro-Kann — Classical (3.Nc3)",
+        "rnbqkbnr/pp1ppppp/2p5/8/3PP3/8/PPP1NPPP/RNBQKB1R":"Caro-Kann — 3.Nd2",
+        "rnbqkbnr/pp1ppppp/2p5/8/3PP3/8/PPP2PPP/RNBQKBNR":"Caro-Kann — Advance (3.e5)",
+        "rnbqkbnr/pp1ppppp/2p5/4P3/3P4/8/PPP2PPP/RNBQKBNR":"Caro-Kann — Advance",
+        // ── Pirc / Modern ─────────────────────────────────────────────────────
+        "rnbqkbnr/ppp1pppp/3p4/8/4P3/8/PPPP1PPP/RNBQKBNR":"Pirc Defence (1...d6)",
+        "rnbqkbnr/ppp1pppp/3p4/8/3PP3/8/PPP2PPP/RNBQKBNR":"Pirc/Modern (2.d4)",
+        "rnbqkb1r/ppp1pp1p/3p1np1/8/3PP3/2N5/PPP2PPP/R1BQKBNR":"Pirc — Austrian Attack",
+        // ── Scandinavian & Alekhine ────────────────────────────────────────────
+        "rnbqkbnr/ppp1pppp/8/3p4/3P4/8/PPP1PPPP/RNBQKBNR":"Scandinavian Defence",
+        "rnbqkb1r/ppp1pppp/5n2/3p4/3P4/5N2/PPP1PPPP/RNBQKB1R":"Scandinavian — Exchange",
+        "rnbqkb1r/pppppppp/5n2/8/4P3/8/PPPP1PPP/RNBQKBNR":"Alekhine's Defence",
+        "rnbqkb1r/pppppppp/5n2/4P3/3P4/8/PPP2PPP/RNBQKBNR":"Alekhine — Four Pawns Attack",
+        // ── Queen's Pawn – Closed ─────────────────────────────────────────────
+        "rnbqkb1r/pppppppp/5n2/8/3P4/8/PPP1PPPP/RNBQKBNR":"Indian Defence (1...Nf6)",
+        "rnbqkb1r/pppppp1p/5np1/8/3P4/8/PPP1PPPP/RNBQKBNR":"King's Indian Defence Setup",
+        "rnbqk2r/ppppppbp/5np1/8/2PPP3/2N5/PP3PPP/R1BQKBNR":"King's Indian (4.e4)",
+        "rnbq1rk1/ppppppbp/5np1/8/2PPP3/2N2N2/PP3PPP/R1BQKB1R":"King's Indian (5.Nf3)",
+        "rnbqk2r/ppp1ppbp/3p1np1/8/2PPP3/2N2N2/PP3PPP/R1BQKB1R":"King's Indian — Classical",
+        "rnbqk2r/ppp1pp1p/3p1np1/6p1/2PPP3/2N2N2/PP3PPP/R1BQKB1R":"King's Indian — Sämisch",
+        "rnbqk2r/ppp1pp1p/3p1np1/8/2PPP3/2N2N2/PP3PPP/R1BQKB1R":"King's Indian — Averbakh",
+        "rnbqk2r/ppp1ppbp/3p1np1/8/2PP4/2N2N2/PP2PPPP/R1BQKB1R":"King's Indian — Fianchetto",
+        "rnbqkb1r/pppp1ppp/4pn2/8/2PP4/2N5/PP2PPPP/R1BQKBNR":"Nimzo-Indian Prep",
+        "rnbqk2r/pppp1ppp/4pn2/8/1bPP4/2N5/PP2PPPP/R1BQKBNR":"Nimzo-Indian Defence",
+        "rnbqk2r/pppp1ppp/4pn2/8/1bPP4/2N2N2/PP2PPPP/R1BQKB1R":"Nimzo-Indian — Classical",
+        "rnbqk2r/pppp1ppp/4pn2/8/1bPP4/P1N5/1P2PPPP/R1BQKBNR":"Nimzo-Indian — Sämisch",
+        "rnbqkb1r/ppp1pppp/5n2/3p4/2PP4/2N5/PP2PPPP/R1BQKBNR":"Grünfeld Defence Setup",
+        "rnbqkb1r/ppp1pp1p/5np1/3p4/2PP4/2N5/PP2PPPP/R1BQKBNR":"Grünfeld Defence",
+        "rnbqkb1r/ppp1pp1p/5np1/3p4/2PP4/2N2N2/PP2PPPP/R1BQKB1R":"Grünfeld (4.Nf3)",
+        "rnbqkb1r/ppp1pp1p/5np1/8/2pPP3/2N5/PP3PPP/R1BQKBNR":"Grünfeld — Exchange",
+        "rnbqkbnr/ppp1pppp/8/3p4/2PP4/8/PP2PPPP/RNBQKBNR":"Queen's Gambit (2.c4)",
+        "rnbqkbnr/ppp2ppp/4p3/3p4/2PP4/8/PP2PPPP/RNBQKBNR":"QGD (2...e6)",
+        "rnbqkbnr/pp3ppp/2p1p3/3p4/2PP4/5N2/PP2PPPP/RNBQKB1R":"QGD — Semi-Slav",
+        "rnbqkbnr/ppp1p1pp/5p2/3p4/2PP4/8/PP2PPPP/RNBQKBNR":"QGD Slav Defence",
+        "rnbqkbnr/ppp1p1pp/5p2/3p4/2PP4/2N5/PP2PPPP/R1BQKBNR":"Slav — 3.Nc3",
+        "rnbqkbnr/ppp1p1pp/5p2/3p4/2PP4/5N2/PP2PPPP/RNBQKB1R":"Slav — 3.Nf3",
+        "rnbqkbnr/ppp1pppp/8/8/2pP4/8/PP2PPPP/RNBQKBNR":"Queen's Gambit Accepted",
+        "rnbqkb1r/ppp2ppp/4pn2/3p4/2PP4/2N5/PP2PPPP/R1BQKBNR":"QGD — Orthodox",
+        "r1bqkb1r/pppn1ppp/4pn2/3p4/2PP4/2N2N2/PP2PPPP/R1BQKB1R":"QGD — Ragozin",
+        "rnbqkbnr/ppp1pppp/8/3p4/3P4/8/PPP1PPPP/RNBQKBNR":"Queen's Pawn — 1...d5",
+        "rnbqkbnr/ppppp1pp/8/5p2/3P4/8/PPP1PPPP/RNBQKBNR":"Dutch Defence",
+        "rnbqkb1r/ppppp1pp/5n2/5p2/3P4/5N2/PPP1PPPP/RNBQKB1R":"Dutch — Leningrad",
+        "rnbq1rk1/ppppp1bp/5np1/5p2/3P4/5NP1/PPP1PPBP/RNBQ1RK1":"Dutch — Leningrad Mainline",
+        "rnbqkb1r/ppppp2p/5np1/5p2/2PP4/5N2/PP2PPPP/RNBQKB1R":"Dutch — Stonewall",
+        "rnbqkbnr/pppp1ppp/8/4p3/3PP3/8/PPP2PPP/RNBQKBNR":"Centre Game (2.d4)",
+        "rnbqkbnr/pppp1ppp/8/4p3/2PPP3/8/PP3PPP/RNBQKBNR":"Danish Gambit (3.c3)",
+        "rnbqkbnr/ppp2ppp/8/3pp3/2PPP3/8/PP3PPP/RNBQKBNR":"Danish Gambit Accepted",
+        // ── English ───────────────────────────────────────────────────────────
+        "rnbqkbnr/pppp1ppp/8/4p3/2P5/8/PP1PPPPP/RNBQKBNR":"English — Symmetrical",
+        "rnbqkb1r/pppp1ppp/5n2/4p3/2P5/2N5/PP1PPPPP/R1BQKBNR":"English — Reversed Sicilian",
+        "rnbqkb1r/pppppppp/5n2/8/2P5/8/PP1PPPPP/RNBQKBNR":"English (1...Nf6)",
+        "rnbqkb1r/pp1ppppp/5n2/2p5/2P5/2N5/PP1PPPPP/R1BQKBNR":"English — Symmetrical 4-Knights",
+        "rnbqkb1r/pp1ppppp/5n2/2p5/2PP4/8/PP2PPPP/RNBQKBNR":"English — 2.d4",
+        // ── Queen's Indian & related ──────────────────────────────────────────
+        "rnbqkb1r/p1pppppp/1p3n2/8/2PP4/5N2/PP2PPPP/RNBQKB1R":"Queen's Indian Defence",
+        "rnbqk2r/p1ppppbp/1p3np1/8/2PP4/2N2N2/PP2PPPP/R1BQKB1R":"Queen's Indian — Classical",
+        "rnbqkb1r/pppp1ppp/4pn2/8/3P4/5N2/PPP1PPPP/RNBQKB1R":"Indian — 2.Nf3 e6",
+        "rnbqkb1r/pppp1ppp/4pn2/8/2PP4/5N2/PP2PPPP/RNBQKB1R":"Bogo-Indian",
+        // ── Catalan ───────────────────────────────────────────────────────────
+        "rnbqkb1r/ppp2ppp/4pn2/3p4/2PP4/5NP1/PP2PP1P/RNBQKB1R":"Catalan Opening",
+        "rnbqk2r/ppp1bppp/4pn2/3p4/2PP4/5NP1/PP2PP1P/RNBQKB1R":"Catalan — Closed",
+        "rnbqkb1r/ppp2ppp/4pn2/8/2pP4/5NP1/PP2PP1P/RNBQKB1R":"Catalan — Open",
+        // ── Trompowsky & others ────────────────────────────────────────────────
+        "rnbqkb1r/pppppppp/5n2/6B1/3P4/8/PPP1PPPP/RN1QKBNR":"Trompowsky Attack",
+        "rnbqkbnr/pppppp1p/6p1/8/3P4/8/PPP1PPPP/RNBQKBNR":"Modern Defence (1...g6)",
+        "rnbqkb1r/pppppppp/5n2/8/8/5N2/PPPPPPPP/RNBQKB1R":"Symmetrical Opening",
+        // ── Misc King's Pawn ──────────────────────────────────────────────────
+        "rnbqkbnr/ppp1pppp/3p4/8/3PP3/8/PPP2PPP/RNBQKBNR":"Pirc/Modern — 2.d4",
+        "rnbqkb1r/pppp1ppp/4pn2/8/4P3/5N2/PPPP1PPP/RNBQKB1R":"King's Pawn — 2...e6",
+        "rnbqkbnr/ppp2ppp/3p4/4p3/4PP2/8/PPPP2PP/RNBQKBNR":"King's Gambit Declined — Classical",
+    };
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  §4  BOARD ADAPTERS
+    // ═══════════════════════════════════════════════════════════════════
+
+    // ── 4a. Lichess Adapter ──────────────────────────────────────────
+
+    const LichessAdapter = {
+
+        // ── Board element ────────────────────────────────────────────────
+        getBoardEl() { return document.querySelector("cg-board"); },
+
+        // ── Orientation: "orientation-black" → you are playing black ────
+        isFlipped() { return !!document.querySelector(".cg-wrap.orientation-black"); },
+
+        // ── FEN from DOM pieces ──────────────────────────────────────────
+        // Works for live games, correspondence, analysis, puzzles, TV.
+        getFEN() {
+            const cgBoard = this.getBoardEl();
+            if (!cgBoard) return null;
+            const flipped = this.isFlipped();
+
+            // Use multiple fallbacks for board width (offsetWidth can be 0 in correspondence)
+            const w = cgBoard.offsetWidth ||
+                      cgBoard.clientWidth ||
+                      cgBoard.getBoundingClientRect().width;
+            if (!w) return null;
+            const size = w / 8;
+
+            const grid = {};
+            const typeMap = { pawn:"p", rook:"r", knight:"n", bishop:"b", queen:"q", king:"k" };
+
+            cgBoard.querySelectorAll("piece").forEach(el => {
+                // Lichess uses CSS transform: translate(Xpx, Ypx)
+                const style = el.style.transform || el.style.webkitTransform || "";
+                const m = style.match(/translate\(\s*(-?\d+(?:\.\d+)?)px,\s*(-?\d+(?:\.\d+)?)px\s*\)/);
+                if (!m) return;
+
+                const gx = Math.round(parseFloat(m[1]) / size);
+                const gy = Math.round(parseFloat(m[2]) / size);
+                if (gx < 0 || gx > 7 || gy < 0 || gy > 7) return;
+
+                const file = flipped ? (7 - gx) : gx;
+                const rank = flipped ? gy         : (7 - gy);
+                const sq   = String.fromCharCode(97 + file) + (rank + 1);
+                const cls  = el.className || "";
+                const isWhite   = cls.includes("white");
+                const pieceType = Object.keys(typeMap).find(t => cls.includes(t));
+                if (!pieceType) return;
+                grid[sq] = isWhite ? typeMap[pieceType].toUpperCase() : typeMap[pieceType];
+            });
+
+            const rows = [];
+            for (let r = 7; r >= 0; r--) {
+                let row = "", empty = 0;
+                for (let f = 0; f < 8; f++) {
+                    const pc = grid[String.fromCharCode(97 + f) + (r + 1)];
+                    if (pc) { if (empty) { row += empty; empty = 0; } row += pc; }
+                    else empty++;
+                }
+                if (empty) row += empty;
+                rows.push(row);
+            }
+
+            const turn     = this._detectTurn(grid);
+            const castling = this._estimateCastling(grid);
+            return `${rows.join("/")} ${turn} ${castling} - 0 1`;
+        },
+
+        // ── Turn detection — 5-method cascade ───────────────────────────
+        // This is the most critical method. Each method is tried in order.
+        _detectTurn(grid) {
+
+            // ── Method 1: Running clock (bullet / blitz / rapid) ─────────
+            const BOTTOM_RUNNING = [
+                ".rclock-bottom .time--running",
+                ".rclock-bottom.running",
+                ".rclock-bottom .clock--run",
+                ".rclock-bottom time.running",
+                ".clocks .clock-bottom .time--running",
+                ".clocks .clock-bottom.running",
+            ];
+            const TOP_RUNNING = [
+                ".rclock-top .time--running",
+                ".rclock-top.running",
+                ".rclock-top .clock--run",
+                ".rclock-top time.running",
+                ".clocks .clock-top .time--running",
+                ".clocks .clock-top.running",
+            ];
+            if (BOTTOM_RUNNING.some(s => document.querySelector(s)))
+                return this.isFlipped() ? "b" : "w";
+            if (TOP_RUNNING.some(s => document.querySelector(s)))
+                return this.isFlipped() ? "w" : "b";
+
+            // ── Method 2: Lichess internal JS state ──────────────────────
+            // Lichess exposes game data on window objects in various formats
+            try {
+                // Newer Lichess: window.lichess.analysis or round data
+                const lc = (typeof unsafeWindow !== "undefined" ? unsafeWindow : window).lichess;
+                if (lc) {
+                    // Analysis/study page
+                    if (lc.analysis?.node?.fen) {
+                        const fen = lc.analysis.node.fen;
+                        return fen.split(" ")[1] === "w" ? "w" : "b";
+                    }
+                    // Round page
+                    if (lc.round?.data?.game?.turns !== undefined) {
+                        return lc.round.data.game.turns % 2 === 0 ? "w" : "b";
+                    }
+                }
+            } catch(e) {}
+
+            // ── Method 3: Count moves in move list (correspondence) ───────
+            // Each full move adds 2 half-moves. Count individual half-moves.
+            // Lichess renders moves as <kwdb>, <move>, or elements with .move class.
+            const moveEls = document.querySelectorAll(
+                "kwdb, l4x > index ~ *, .moves kwdb, .tview2 kwdb, " +
+                ".analyse__moves move, .round__moves move, move"
+            );
+            if (moveEls.length > 0) {
+                // Filter out non-move elements (index labels, etc.)
+                const actualMoves = [...moveEls].filter(el => {
+                    const t = el.tagName.toLowerCase();
+                    // Lichess move elements are <kwdb> or <move>; index is <index>
+                    return t === "kwdb" || t === "move";
+                });
+                if (actualMoves.length > 0) {
+                    // Even count → white's turn next; odd → black's turn next
+                    return actualMoves.length % 2 === 0 ? "w" : "b";
+                }
+            }
+
+            // ── Method 4: Active player DOM indicators ───────────────────
+            // Lichess marks the active player in several ways
+            const turnIndicators = [
+                // Correspondence "Your turn" text
+                ".correspondence .yourTurn",
+                ".yourTurn",
+                // Player cards
+                ".player.active.black",
+                ".player.black.active",
+                // Highlight on active side
+                ".rcontrols .active",
+                // Move-form visible means it's your turn
+                ".move-form",
+            ];
+            for (const sel of turnIndicators) {
+                const el = document.querySelector(sel);
+                if (!el) continue;
+                // If the "active" indicator is for black, it's black's turn
+                if (sel.includes("black") || (el.closest(".player.black"))) return "b";
+                // If it's for white
+                if (sel.includes("white") || (el.closest(".player.white"))) return "w";
+                // Generic "your turn" → use orientation
+                return this.isFlipped() ? "b" : "w";
+            }
+
+            // ── Method 5: Page text search for "Your turn" ───────────────
+            // Lichess correspondence shows "Your turn" as visible text
+            const bodyText = document.body.innerText || "";
+            if (bodyText.includes("Your turn")) {
+                return this.isFlipped() ? "b" : "w";
+            }
+
+            // ── Method 6: Piece parity from grid ─────────────────────────
+            // Count pieces to estimate plies played (rough heuristic).
+            // Standard start: 32 pieces. Each capture removes one.
+            // If total pieces suggest an odd ply count, it's black's turn.
+            if (grid && Object.keys(grid).length > 0) {
+                const whitePawns = Object.values(grid).filter(p => p === "P").length;
+                const blackPawns = Object.values(grid).filter(p => p === "p").length;
+                // If white has moved a pawn and black hasn't responded yet → black's turn
+                // This is a very rough heuristic used only as absolute last resort
+                const totalPawns = whitePawns + blackPawns;
+                if (totalPawns < 16) {
+                    // Some captures happened; can't reliably determine turn
+                }
+            }
+
+            // Default: white to move
+            return "w";
+        },
+
+        // ── Castling rights from king/rook positions ─────────────────────
+        _estimateCastling(grid) {
+            let r = "";
+            if (grid["e1"]==="K") {
+                if (grid["h1"]==="R") r += "K";
+                if (grid["a1"]==="R") r += "Q";
+            }
+            if (grid["e8"]==="k") {
+                if (grid["h8"]==="r") r += "k";
+                if (grid["a8"]==="r") r += "q";
+            }
+            return r || "-";
+        },
+
+        // ── Which side am I playing? ─────────────────────────────────────
+        getPlayingAs() {
+            // Method 1: WebSocket server-confirmed color
+            if (_wsMyColor === "black") return 2;
+            if (_wsMyColor === "white") return 1;
+            // Method 2: Lichess internal JS round data
+            try {
+                const lc = (typeof unsafeWindow !== "undefined" ? unsafeWindow : window).lichess;
+                if (lc?.round?.data?.player?.color) {
+                    return lc.round.data.player.color === "black" ? 2 : 1;
+                }
+            } catch(e) {}
+            // Method 3: Board orientation
+            return this.isFlipped() ? 2 : 1;
+        },
+
+        // ── Whose turn is it? ────────────────────────────────────────────
+        getTurn() {
+            const f = this.getFEN();
+            if (!f) return null;
+            return f.split(" ")[1] === "w" ? 1 : 2;
+        },
+
+        // ── Is it my turn? ───────────────────────────────────────────────
+        isItMyTurn() {
+            // Method 1: WebSocket-intercepted state (ground truth from server)
+            if (_wsMyColor !== null) {
+                return _wsIsMyTurn;
+            }
+
+            // Method 2: Lichess internal JS round data
+            try {
+                const lc = (typeof unsafeWindow !== "undefined" ? unsafeWindow : window).lichess;
+                if (lc?.round?.data) {
+                    const myColor = lc.round.data.player?.color;
+                    const turns   = lc.round.data.game?.turns;
+                    const isEnd   = lc.round.data.game?.status?.id >= 30;
+                    if (isEnd) return false;
+                    if (myColor !== undefined && turns !== undefined) {
+                        return myColor === (turns % 2 === 0 ? "white" : "black");
+                    }
+                }
+            } catch(e) {}
+
+            // Method 3: Running clock DOM (live games)
+            const bottomRunning = !!(
+                document.querySelector(".rclock-bottom .time--running") ||
+                document.querySelector(".rclock-bottom.running")
+            );
+            if (bottomRunning) return !this.isFlipped();
+            const topRunning = !!(
+                document.querySelector(".rclock-top .time--running") ||
+                document.querySelector(".rclock-top.running")
+            );
+            if (topRunning) return this.isFlipped();
+
+            // Method 4: Correspondence "Your turn" DOM element
+            if (document.querySelector(".corresp .yourTurn, .correspondence .yourTurn")) return true;
+
+            // Method 5: FEN parity vs orientation
+            return this.getTurn() === this.getPlayingAs();
+        },
+
+        // ── Clock reading ────────────────────────────────────────────────
+        getRemainingTimeSec() {
+            const el = document.querySelector(
+                ".rclock-bottom .time, .rclock.rclock-bottom time, " +
+                ".clocks .clock-bottom .time, .clocks .clock-bottom time"
+            );
+            return el ? parseTimeString(el.innerText || el.textContent) : null;
+        },
+
+        // ── Move execution ────────────────────────────────────────────────
+        // PRIMARY:  send move via the intercepted Lichess game WebSocket.
+        //           This is how all proven Lichess bots work — bypass the UI
+        //           entirely and talk directly to the server.
+        // FALLBACK: Chessground pointer events (click-click method).
+        //           Chessground listens on DOCUMENT for pointermove/pointerup,
+        //           so events must bubble from cg-board → document.
+        makeMove(move) {
+            const uci   = move.slice(0, 4);
+            const promo = move.length > 4 ? move[4] : null;
+            const full  = promo ? uci + promo : uci;
+
+            // ── Method 1: WebSocket (most reliable, works for all game types) ─
+            if (_sendMoveWS(full)) {
+                return; // success
+            }
+
+            // ── Method 2: Chessground click-click via pointer events ──────────
+            // Per Chessground source (events.ts / drag.ts):
+            //   - pointerdown on cg-board  → selects the piece
+            //   - document pointermove     → tracks drag (we dispatch to document)
+            //   - document pointerup       → drops the piece
+            const from  = move.slice(0, 2);
+            const to    = move.slice(2, 4);
+            const board = this.getBoardEl();
+            if (!board) return;
+            const fc = this._squareCoords(from);
+            const tc = this._squareCoords(to);
+            if (!fc || !tc) return;
+
+            // A.C.A.S (the #1 Lichess userscript) confirmed: Lichess uses mousedown
+            // Chessground binds mousedown on the board element, then mousemove/mouseup
+            // on document. Use randomized coordinates within the square (like ACAS does).
+            const mkMouse = (type, x, y, buttons) => new MouseEvent(type, {
+                bubbles: true, cancelable: true,
+                clientX: x, clientY: y,
+                button: 0, buttons,
+                view: window,
+            });
+
+            // Slight random offset within square (more human-like, less detectable)
+            const jitter = () => (Math.random() - 0.5) * 8;
+
+            // Step 1: mousedown on FROM square (selects the piece)
+            board.dispatchEvent(mkMouse("mousedown", fc.x + jitter(), fc.y + jitter(), 1));
+
+            setTimeout(() => {
+                // Step 2: mousemove on document (Chessground drag tracking)
+                const mx = (fc.x + tc.x) / 2, my = (fc.y + tc.y) / 2;
+                document.dispatchEvent(mkMouse("mousemove", mx, my, 1));
+                document.dispatchEvent(mkMouse("mousemove", tc.x + jitter(), tc.y + jitter(), 1));
+
+                setTimeout(() => {
+                    // Step 3: mouseup on document (Chessground drops piece)
+                    document.dispatchEvent(mkMouse("mouseup", tc.x + jitter(), tc.y + jitter(), 0));
+
+                    if (promo) setTimeout(() => this._pickPromotion(promo), 400);
+                    setTimeout(() => this._confirmMove(), 500);
+                }, 50);
+            }, 50);
+        },
+
+        // ── Absolute screen centre of an algebraic square ─────────────────
+        _squareCoords(alg) {
+            const board = this.getBoardEl();
+            if (!board) return null;
+            const rect    = board.getBoundingClientRect();
+            if (!rect.width) return null;
+            const size    = rect.width / 8;
+            const flipped = this.isFlipped();
+            const file    = alg.charCodeAt(0) - 97;
+            const rank    = parseInt(alg[1]) - 1;
+            return {
+                x: rect.left + (flipped ? (7 - file) : file)        * size + size / 2,
+                y: rect.top  + (flipped ? rank        : (7 - rank)) * size + size / 2,
+            };
+        },
+
+        // ── Promotion piece picker ────────────────────────────────────────
+        _pickPromotion(piece) {
+            const map  = { q: "queen", r: "rook", n: "knight", b: "bishop" };
+            const name = map[piece] || "queen";
+            const sel  = `.promotion-choice .${name}, .cg-promotion .${name}, cg-board .${name}`;
+            const el   = document.querySelector(sel);
+            if (el) { el.click(); return; }
+            // Fallback: click first option (always queen in Lichess order)
+            const first = document.querySelector(".promotion-choice piece, .cg-promotion piece");
+            if (first) first.click();
+        },
+
+        isInCheck() {
+            return !!document.querySelector("cg-board piece.king.check, .check");
+        },
+
+        // ── Correspondence move confirmation ─────────────────────────────
+        // After placing a piece in Lichess correspondence, a "Confirm move"
+        // button appears. We must click it to submit the move.
+        _confirmMove() {
+            // Lichess renders the confirm button with various selectors
+            const confirmSelectors = [
+                "button.confirm",
+                ".move-confirm .yes",
+                ".move-confirm button",
+                "[data-action='confirm']",
+                "button.submit",
+                ".submit-move",
+                // The specific Lichess round confirmation UI
+                ".rcontrols .confirm",
+                // Older Lichess
+                "form.move .submit",
+            ];
+            for (const sel of confirmSelectors) {
+                const btn = document.querySelector(sel);
+                if (btn && btn.offsetParent !== null) { // visible
+                    btn.click();
+                    return;
+                }
+            }
+            // If no confirm button found, the move was auto-submitted (live game)
+        },
+    };
+
+    // ── 4b. Chess.com Adapter ────────────────────────────────────────
+
+    const ChesscomAdapter = {
+        // Detect if we are on a puzzle page (user plays both sides, no fixed color)
+        isPuzzle() {
+            return window.location.pathname.includes("/puzzles") ||
+                   !!document.querySelector(".puzzle-layout, .board-layout-puzzle, [data-cy='puzzle-board']");
+        },
+
+        getBoardEl() { return document.querySelector("chess-board, wc-chess-board"); },
+
+        isFlipped() {
+            const b = this.getBoardEl(); if (!b) return false;
+            if (b.classList.contains("flipped")) return true;
+            try { return b.game?.getPlayingAs?.() === "b"; } catch(e) {}
+            return false;
+        },
+
+        getFEN() {
+            const b = this.getBoardEl();
+            if (!b) return null;
+            // Try game object first
+            if (b.game) {
+                try {
+                    if (typeof b.game.getFEN === "function") return b.game.getFEN();
+                    if (typeof b.game.fen === "string")       return b.game.fen;
+                    if (b.game.getPosition)                   return b.game.getPosition();
+                } catch(e) {}
+            }
+            // Puzzle fallback: read FEN from the puzzle controller
+            try {
+                const ctrl = document.querySelector("chess-board")?.puzzleController ||
+                             document.querySelector("wc-chess-board")?.puzzleController;
+                if (ctrl?.getFEN) return ctrl.getFEN();
+                if (ctrl?.fen)    return ctrl.fen;
+            } catch(e) {}
+            return null;
+        },
+
+        getTurn() {
+            const b = this.getBoardEl(); if (!b?.game) return null;
+            try { const t=b.game.getTurn(); return (t==="w"||t===1)?1:(t==="b"||t===2)?2:null; } catch(e) {}
+            return null;
+        },
+
+        getPlayingAs() {
+            // On puzzles you play both sides — return the current turn color
+            if (this.isPuzzle()) return this.getTurn();
+            const b = this.getBoardEl(); if (!b?.game) return null;
+            try { const p=b.game.getPlayingAs(); return (p==="w"||p===1)?1:(p==="b"||p===2)?2:null; } catch(e) {}
+            return null;
+        },
+
+        getRemainingTimeSec() {
+            if (this.isPuzzle()) return null; // puzzles have no clock
+            const pa = this.getPlayingAs();
+            const el = document.querySelector(pa===2?".clock-top .clock-time-monospace":".clock-bottom .clock-time-monospace");
+            return el ? parseTimeString(el.innerText) : null;
+        },
+
+        makeMove(move) {
+            const b = this.getBoardEl(); if (!b) return;
+            const from  = move.substring(0,2);
+            const to    = move.substring(2,4);
+            const promo = move.length > 4 ? move.substring(4,5) : "q";
+
+            // Try game.move() API (works for play pages + sometimes puzzles)
+            if (b.game) {
+                try {
+                    const legal = b.game.getLegalMoves?.() || [];
+                    for (const m of legal) {
+                        if (m.from===from && m.to===to) {
+                            b.game.move({...m, promotion:promo, animate:true, userGenerated:true});
+                            return;
+                        }
+                    }
+                } catch(e) {}
+            }
+
+            // Puzzle fallback: simulate mouse click-click on the board squares
+            // Chess.com puzzle boards use square elements with data-square attribute
+            const getSquareEl = (sq) =>
+                b.querySelector(`[data-square="${sq}"]`) ||
+                b.querySelector(`.square-${sq.charCodeAt(0)-96}${sq[1]}`);
+
+            const fromEl = getSquareEl(from);
+            const toEl   = getSquareEl(to);
+
+            const click = (el) => {
+                if (!el) return;
+                el.dispatchEvent(new MouseEvent("mousedown", { bubbles:true, cancelable:true }));
+                el.dispatchEvent(new MouseEvent("mouseup",   { bubbles:true, cancelable:true }));
+                el.dispatchEvent(new MouseEvent("click",     { bubbles:true, cancelable:true }));
+            };
+
+            if (fromEl) {
+                click(fromEl);
+                setTimeout(() => click(toEl || b.querySelector(`[data-square="${to}"]`)), 80);
+            } else {
+                // Last resort: click by board coordinates
+                const rect = b.getBoundingClientRect();
+                const size = rect.width / 8;
+                const flipped = this.isFlipped();
+                const getCoords = (sq) => {
+                    const f = sq.charCodeAt(0)-97, r = parseInt(sq[1])-1;
+                    return {
+                        x: rect.left + (flipped ? (7-f) : f)*size + size/2,
+                        y: rect.top  + (flipped ? r : (7-r))*size + size/2,
+                    };
+                };
+                const fc = getCoords(from), tc = getCoords(to);
+                const mk = (type,x,y) => new MouseEvent(type,{bubbles:true,cancelable:true,clientX:x,clientY:y,view:window});
+                b.dispatchEvent(mk("mousedown", fc.x, fc.y));
+                b.dispatchEvent(mk("mouseup",   fc.x, fc.y));
+                b.dispatchEvent(mk("click",     fc.x, fc.y));
+                setTimeout(() => {
+                    b.dispatchEvent(mk("mousedown", tc.x, tc.y));
+                    b.dispatchEvent(mk("mouseup",   tc.x, tc.y));
+                    b.dispatchEvent(mk("click",     tc.x, tc.y));
+                }, 80);
+            }
+        },
+
+        isItMyTurn() {
+            // Puzzles: always your turn if the board has a valid position
+            if (this.isPuzzle()) {
+                const fen = this.getFEN();
+                return !!fen; // true whenever there's a position to analyze
+            }
+            const b = this.getBoardEl(); if (!b?.game) return false;
+            try { return b.game.getTurn() === b.game.getPlayingAs(); } catch(e) {}
+            return false;
+        },
+
+        isInCheck() { return !!document.querySelector(".in-check,.king-check"); },
+    };
+
+    // ── 4c. Unified API ──────────────────────────────────────────────
+    const BoardAPI = SITE==="lichess" ? LichessAdapter : ChesscomAdapter;
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  §5  UTILITIES
+    // ═══════════════════════════════════════════════════════════════════
+
+    const hexToRgb = hex => {
+        const r = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex);
+        return r ? {r:parseInt(r[1],16),g:parseInt(r[2],16),b:parseInt(r[3],16)} : {r:0,g:0,b:0};
+    };
+    const rgbToHex = (r,g,b) => "#"+((1<<24)+(r<<16)+(g<<8)+b).toString(16).slice(1);
+    const rgbToHsl = (r,g,b) => {
+        r/=255; g/=255; b/=255;
+        const max=Math.max(r,g,b), min=Math.min(r,g,b);
+        let h,s; const l=(max+min)/2;
+        if (max===min) { h=s=0; }
+        else {
+            const d=max-min; s=l>0.5?d/(2-max-min):d/(max+min);
+            switch(max){ case r:h=(g-b)/d+(g<b?6:0);break; case g:h=(b-r)/d+2;break; case b:h=(r-g)/d+4;break; }
+            h/=6;
+        }
+        return {h:h*360,s:s*100,l:l*100};
+    };
+    const hslToRgb = (h,s,l) => {
+        let r,g,b; h/=360; s/=100; l/=100;
+        if (s===0) { r=g=b=l; }
+        else {
+            const q2=(p,q,t)=>{ if(t<0)t+=1; if(t>1)t-=1; if(t<1/6)return p+(q-p)*6*t; if(t<1/2)return q; if(t<2/3)return p+(q-p)*(2/3-t)*6; return p; };
+            const q=l<0.5?l*(1+s):l+s-l*s, p=2*l-q;
+            r=q2(p,q,h+1/3); g=q2(p,q,h); b=q2(p,q,h-1/3);
+        }
+        return {r:Math.round(r*255),g:Math.round(g*255),b:Math.round(b*255)};
+    };
+
+    function parseTimeString(str) {
+        if (!str) return null;
+        const clean = str.replace(/[^0-9:.]/g,"").trim();
+        const parts = clean.split(":").map(Number);
+        if (parts.length===3) return parts[0]*3600+parts[1]*60+parts[2];
+        if (parts.length===2) return parts[0]*60+parts[1];
+        if (parts.length===1) return parts[0];
+        return null;
+    }
+
+    function sanitizeFEN(raw) {
+        if (!raw) return "";
+        let parts = raw.replace(/\s+/g," ").trim().split(" ");
+        if (parts.length < 6) {
+            const def = ["w","-","-","0","1"];
+            for (let i=parts.length; i<6; i++) parts.push(def[i-1]);
+        }
+        if (parts[3] && parts[3]!=="-") parts[3]=parts[3].toLowerCase();
+        return parts.join(" ");
+    }
+
+    function detectOpening(fen) {
+        return fen ? (OPENINGS[fen.split(" ")[0]] || "") : "";
+    }
+
+    function getPieceOnSquare(fenPos, square) {
+        const file=square.charCodeAt(0)-97, rank=parseInt(square[1])-1;
+        const rows=fenPos.split("/"), row=rows[7-rank]; if (!row) return null;
+        let col=0;
+        for (const ch of row) { if (!isNaN(ch)){col+=parseInt(ch);}else{if(col===file)return ch;col++;} }
+        return null;
+    }
+
+    function isSacrificialMove(fen, move) {
+        try {
+            const pos=fen.split(" ")[0];
+            const from=move.slice(0,2), to=move.slice(2,4);
+            const mover=getPieceOnSquare(pos,from), captured=getPieceOnSquare(pos,to);
+            if (!mover) return false;
+            const moverVal=PIECE_VALUES[mover]||0, capturedVal=captured?(PIECE_VALUES[captured]||0):0;
+            return moverVal>300 && capturedVal<moverVal;
+        } catch(e) { return false; }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  §6  STATE & SETTINGS
+    // ═══════════════════════════════════════════════════════════════════
+
+    const DEFAULT_SETTINGS = {
+        engineMode: "auto",
+        depth: 18, maxThinkingTime: 2000, contempt: 100,
+        searchMoves: "", multiPVCount: 1,
+        autoRun: true, autoMove: true, autoQueue: false,
+        hideAfterMove: false, preAnalyze: false,
+        showPVArrows: false, pvDepth: 5, pvShowNumbers: false,
+        pvCustomGradient: false, pvStartColor: "#00e676", pvEndColor: "#ff5252",
+        minDelay: 0, maxDelay: 0,
+        highlightColor: "#00e5ff", visualType: "outline",
+        innerOpacity: 0.55, outerOpacity: 0.18, gradientBias: 0,
+        arrowOpacity: 0.82, arrowWidth: 14,
+        visualOutlineWidth: 4, visualOutlineOpacity: 0.55,
+        visualOutlineGlow: true, visualOutlineGlowRadius: 40,
+        visualDuration: 0, visualFadeOut: true,
+        themeBg: "#0d0d1a", themeText: "#e4e4f0",
+        themeBorder: "#2a2a45", themePrimary: "#00e676",
+        themeSecondary: "#40c4ff", menuOpacity: 0.96,
+        debugLogs: false, enableHistory: true,
+        menuPosition: "top-right", showEvalBar: true, evalBarSide: "left",
+        enableSound: true, showWinProb: true,
+        showOpeningName: true, showMoveQuality: true, adaptiveDepth: false,
+    };
+
+    const settings = {...DEFAULT_SETTINGS};
+
+    function saveSetting(key, val) { settings[key]=val; GM_setValue(`apex_${key}`,val); }
+    function loadSettings() {
+        Object.keys(DEFAULT_SETTINGS).forEach(k => {
+            const v = GM_getValue(`apex_${k}`);
+            if (v !== undefined) settings[k] = v;
+        });
+        state.history = GM_getValue("apex_history", []);
+    }
+
+    const state = {
+        isThinking: false, ui: {},
+        lastRawFEN: "N/A", lastSentFEN: "", lastSanitizedBoardFEN: "",
+        lastMoveResult: "Ready.", lastLiveResult: "Awaiting position…",
+        lastPayload: "N/A", lastResponse: "N/A",
+        moveTargetTime: 0, calculatedDelay: 0,
+        localEngine: null, localConfigSent: false,
+        currentCloudRequest: null, currentBestMove: null,
+        currentPV: [], analysisStartTime: 0,
+        h: 180, s: 100, l: 50,
+        newGameObserver: null, queueTimeout: null,
+        localEval: null, localMate: null, localPV: null, localDepth: null,
+        history: [], hasSavedCurrentGameResult: false,
+        lastSeenFEN: "", playingAs: null, visuals: [],
+        multiPVData: {}, openingName: "", currentWinProb: 50,
+        prevEvalCP: null, prevBestMove: null,
+        lastMoveQuality: null, preAnalysisFEN: "",
+        _isPreAnalysis: false,       // true while running fenOverride analysis
+        _ourTurnFEN: "",             // FEN of our last real-turn analysis
+        preAnalysisBestMove: null,   // best move from pre-analysis
+        preAnalysisPV: null,         // PV from pre-analysis
+        _watchdogTimer: null,        // timeout handle to reset stuck isThinking
+        _moveFired: false,
+        currentLocalMultiPV: 1, secondBestEvalCP: null,
+        positionBeforeMove: null, prevWasMate: false,
+        evalHistory: [],          // array of { cp: number, mate: number|null }
+        siteLabel: SITE==="lichess" ? "Lichess" : "Chess.com",
+        engineStatusText: "",
+        cascadeStage: 0,          // for auto-cascade
+    };
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  §7  ADAPTIVE DEPTH
+    // ═══════════════════════════════════════════════════════════════════
+
+    function getAdaptiveDepth() {
+        if (!settings.adaptiveDepth) return settings.depth;
+        const secs = BoardAPI.getRemainingTimeSec?.() ?? null;
+        if (secs === null) return settings.depth;
+        if (secs <  5) return Math.min(settings.depth, 4);
+        if (secs < 15) return Math.min(settings.depth, 8);
+        if (secs < 30) return Math.min(settings.depth, 12);
+        if (secs < 60) return Math.min(settings.depth, 15);
+        return settings.depth;
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  §8  SOUND
+    // ═══════════════════════════════════════════════════════════════════
+
+    const Sound = {
+        ctx: null,
+        get() { if (!this.ctx) try { this.ctx = new (window.AudioContext||window.webkitAudioContext)(); } catch(e){} return this.ctx; },
+        play(type="found") {
+            if (!settings.enableSound) return;
+            const ctx = this.get(); if (!ctx) return;
+            const osc=ctx.createOscillator(), gain=ctx.createGain();
+            osc.connect(gain); gain.connect(ctx.destination);
+            const t = ctx.currentTime;
+            switch(type) {
+                case "found":
+                    osc.frequency.setValueAtTime(880,t); osc.frequency.setValueAtTime(1108,t+0.1);
+                    gain.gain.setValueAtTime(0.28,t); gain.gain.exponentialRampToValueAtTime(0.001,t+0.35);
+                    osc.start(t); osc.stop(t+0.35); break;
+                case "brilliant":
+                    osc.type="triangle";
+                    osc.frequency.setValueAtTime(660,t); osc.frequency.setValueAtTime(880,t+0.1);
+                    osc.frequency.setValueAtTime(1320,t+0.22);
+                    gain.gain.setValueAtTime(0.32,t); gain.gain.exponentialRampToValueAtTime(0.001,t+0.55);
+                    osc.start(t); osc.stop(t+0.55); break;
+                case "blunder":
+                    osc.frequency.setValueAtTime(440,t); osc.frequency.setValueAtTime(220,t+0.18);
+                    gain.gain.setValueAtTime(0.22,t); gain.gain.exponentialRampToValueAtTime(0.001,t+0.42);
+                    osc.start(t); osc.stop(t+0.42); break;
+                case "checkmate":
+                    osc.type="sawtooth";
+                    osc.frequency.setValueAtTime(220,t); osc.frequency.setValueAtTime(330,t+0.15);
+                    osc.frequency.setValueAtTime(440,t+0.3); osc.frequency.setValueAtTime(220,t+0.5);
+                    gain.gain.setValueAtTime(0.38,t); gain.gain.exponentialRampToValueAtTime(0.001,t+0.95);
+                    osc.start(t); osc.stop(t+0.95); break;
+                case "tick":
+                    osc.frequency.setValueAtTime(1200,t);
+                    gain.gain.setValueAtTime(0.08,t); gain.gain.exponentialRampToValueAtTime(0.001,t+0.08);
+                    osc.start(t); osc.stop(t+0.08); break;
+            }
+        }
+    };
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  §9  EVAL BAR (gradient + smooth)
+    // ═══════════════════════════════════════════════════════════════════
+
+    const EvalBar = {
+        el: null, innerEl: null, labelEl: null, rafId: null,
+
+        evalToWinProb(cp, isMate, mateVal) {
+            if (isMate) return mateVal > 0 ? 97 : 3;
+            return 100 / (1 + Math.exp(-0.4 * (cp / 100)));
+        },
+
+        // Color gradient: red (losing) → yellow (equal) → green (winning)
+        _wpColor(wp) {
+            if (wp >= 65) return "#00e676"; // green — winning
+            if (wp >= 50) {
+                const f = (wp-50)/15;
+                const r = Math.round(255*(1-f)), g = Math.round(230+(25*f));
+                return `rgb(${r},${g},0)`;
+            }
+            if (wp >= 35) {
+                const f = (50-wp)/15;
+                const r = Math.round(255), g = Math.round(230*(1-f));
+                return `rgb(${r},${g},0)`;
+            }
+            return "#ff5252"; // red — losing
+        },
+
+        create() {
+            if (this.el) return;
+            this.el = document.createElement("div");
+            this.el.id = "apex-evalbar";
+            this.el.style.cssText = `
+                position:fixed;width:16px;background:#0d0d1a;
+                border:1px solid #2a2a45;border-radius:4px;overflow:visible;
+                z-index:9998;box-shadow:0 2px 12px rgba(0,0,0,.7);
+            `;
+            // Black section (top)
+            const bk = document.createElement("div");
+            bk.id = "apex-eb-black";
+            bk.style.cssText = "background:#1a1a2e;width:100%;height:50%;transition:height .5s cubic-bezier(.4,0,.2,1);border-radius:4px 4px 0 0;";
+            // White section (bottom), has gradient
+            const wh = document.createElement("div");
+            wh.id = "apex-eb-white";
+            wh.style.cssText = "background:#e8e6e1;width:100%;height:50%;transition:height .5s cubic-bezier(.4,0,.2,1);border-radius:0 0 4px 4px;";
+            // Label
+            this.labelEl = document.createElement("div");
+            this.labelEl.id = "apex-eb-label";
+            this.labelEl.style.cssText = `
+                position:absolute;left:50%;transform:translateX(-50%);
+                font-size:8px;font-weight:700;color:#aaa;white-space:nowrap;
+                font-family:'Courier New',monospace;writing-mode:vertical-rl;
+                letter-spacing:1px;bottom:5px;
+            `;
+            this.el.appendChild(bk);
+            this.el.appendChild(wh);
+            this.el.appendChild(this.labelEl);
+            this.innerEl = { black: bk, white: wh };
+            document.body.appendChild(this.el);
+            const loop = () => { this.reposition(); this.rafId = requestAnimationFrame(loop); };
+            this.rafId = requestAnimationFrame(loop);
+        },
+
+        update(evalPawns, mate) {
+            if (!this.el) return;
+            let wp = 50, label = "0.00";
+            if (mate !== null && mate !== undefined && mate !== 0) {
+                wp    = this.evalToWinProb(0, true, mate);
+                label = (mate < 0 ? "-M" : "M") + Math.abs(mate);
+            } else if (evalPawns !== null && evalPawns !== undefined) {
+                const sc = parseFloat(evalPawns);
+                wp    = this.evalToWinProb(sc*100, false, 0);
+                label = (sc >= 0 ? "+" : "") + sc.toFixed(2);
+            }
+            wp = Math.max(3, Math.min(97, wp));
+            state.currentWinProb = wp;
+            const col = this._wpColor(wp);
+            if (this.innerEl) {
+                this.innerEl.black.style.height = (100-wp)+"%";
+                this.innerEl.white.style.height = wp+"%";
+                this.innerEl.white.style.background = `linear-gradient(to top, ${col}, #e8e6e1)`;
+            }
+            if (this.labelEl) this.labelEl.textContent = label;
+        },
+
+        reposition() {
+            if (!this.el) return;
+            const board = BoardAPI.getBoardEl?.();
+            if (!board || !settings.showEvalBar) { this.el.style.display="none"; return; }
+            const rect = board.getBoundingClientRect();
+            if (!rect.width) { this.el.style.display="none"; return; }
+            this.el.style.display="block";
+            this.el.style.height  = rect.height+"px";
+            this.el.style.top     = rect.top+"px";
+            const gap = 8;
+            if (settings.evalBarSide==="right") { this.el.style.left=(rect.right+gap)+"px"; this.el.style.right="auto"; }
+            else { this.el.style.left=(rect.left-16-gap)+"px"; this.el.style.right="auto"; }
+        },
+
+        toggle() {
+            saveSetting("showEvalBar", !settings.showEvalBar);
+            if (!settings.showEvalBar) { if (this.el) this.el.style.display="none"; }
+            else { if (!this.el) this.create(); else this.el.style.display="block"; }
+        },
+        destroy() { if (this.rafId) cancelAnimationFrame(this.rafId); if (this.el){this.el.remove();this.el=null;} }
+    };
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  §10  EVAL GRAPH (sparkline)
+    // ═══════════════════════════════════════════════════════════════════
+
+    function buildEvalGraphSVG() {
+        const hist = state.evalHistory;
+        if (hist.length < 2) return `<div style="height:36px;display:flex;align-items:center;justify-content:center;color:#444;font-size:0.72em;">No eval data yet</div>`;
+        const W = 240, H = 38;
+        const MAX_DISP = 30;
+        const pts = hist.slice(-MAX_DISP);
+        const cpVals = pts.map(p => p.mate !== null ? (p.mate>0?30:-30) : Math.max(-8,Math.min(8,p.cp/100)));
+        const maxAbs = Math.max(1.5, ...cpVals.map(Math.abs));
+        const coords = cpVals.map((v,i) => {
+            const x = pts.length===1 ? W/2 : (i/(pts.length-1))*W;
+            const y = H/2 - (v/maxAbs)*(H/2-3);
+            return [x,y];
+        });
+        const polyline = coords.map(c=>c.join(",")).join(" ");
+        // Area fill
+        const areaUp = coords.map(c=>c.join(",")).join(" ") + ` ${W},${H/2} 0,${H/2}`;
+        // Current point
+        const last = coords[coords.length-1];
+        const lastCP = cpVals[cpVals.length-1];
+        const dotColor = lastCP > 0.3 ? "#00e676" : lastCP < -0.3 ? "#ff5252" : "#aaa";
+        return `<svg width="100%" height="${H}" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" style="overflow:visible;display:block;">
+            <defs>
+                <linearGradient id="egGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#00e676" stop-opacity="0.3"/>
+                    <stop offset="100%" stop-color="#00e676" stop-opacity="0"/>
+                </linearGradient>
+            </defs>
+            <line x1="0" y1="${H/2}" x2="${W}" y2="${H/2}" stroke="#2a2a45" stroke-width="1" stroke-dasharray="3,3"/>
+            <polygon points="${areaUp}" fill="url(#egGrad)" opacity="0.6"/>
+            <polyline points="${polyline}" fill="none" stroke="#00e676" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="${last[0]}" cy="${last[1]}" r="3" fill="${dotColor}" stroke="#0d0d1a" stroke-width="1.5"/>
+        </svg>`;
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  §11  MOVE QUALITY
+    // ═══════════════════════════════════════════════════════════════════
+
+    const MOVE_CLASSES = {
+        BRILLIANT:  { name:"Brilliant",   badge:"!!",  color:"#00d4aa", glow:"#00d4aa55", emoji:"💎", sound:"brilliant" },
+        GREAT:      { name:"Great",       badge:"!",   color:"#5bcefa", glow:"#5bcefa44", emoji:"⭐", sound:"found"     },
+        BEST:       { name:"Best",        badge:"✓",   color:"#00e676", glow:"#00e67644", emoji:"✅", sound:null        },
+        EXCELLENT:  { name:"Excellent",   badge:"★",   color:"#76ff03", glow:"#76ff0333", emoji:"🌟", sound:null        },
+        GOOD:       { name:"Good",        badge:"✔",   color:"#a6e3a1", glow:"#a6e3a122", emoji:"👍", sound:null        },
+        BOOK:       { name:"Book",        badge:"📖",  color:"#88c0d0", glow:"#88c0d033", emoji:"📖", sound:null        },
+        INACCURACY: { name:"Inaccuracy",  badge:"?!",  color:"#ffeb3b", glow:"#ffeb3b33", emoji:"❓", sound:null        },
+        MISTAKE:    { name:"Mistake",     badge:"?",   color:"#ff9800", glow:"#ff980044", emoji:"⚠️", sound:null        },
+        BLUNDER:    { name:"Blunder",     badge:"??",  color:"#f44336", glow:"#f4433644", emoji:"💀", sound:"blunder"   },
+        MISS:       { name:"Missed Win",  badge:"✗",   color:"#e040fb", glow:"#e040fb33", emoji:"😱", sound:null        },
+        CHECKMATE:  { name:"Checkmate!",  badge:"#",   color:"#ff6b9d", glow:"#ff6b9d66", emoji:"♟",  sound:"checkmate" },
+        FORCED:     { name:"Forced",      badge:"→",   color:"#90a4ae", glow:"#90a4ae22", emoji:"🎯", sound:null        },
+    };
+
+    const MoveQuality = {
+        grade(prevCP, newCP, sideWhoMoved, extra={}) {
+            const { isTopMove, secondBestCP, isMate, prevWasMate, fen, move, isBookMove } = extra;
+            if (isMate)      return MOVE_CLASSES.CHECKMATE;
+            if (isBookMove)  return MOVE_CLASSES.BOOK;
+            if (prevWasMate===true && !isMate) return MOVE_CLASSES.MISS;
+            const loss = sideWhoMoved===1 ? (prevCP - newCP) : (newCP - prevCP);
+            if (isTopMove) {
+                const secondLoss = (secondBestCP!==null && secondBestCP!==undefined)
+                    ? (sideWhoMoved===1 ? (prevCP - secondBestCP) : (secondBestCP - prevCP)) : 0;
+                const edge = secondLoss - loss;
+                const isSac = fen && move ? isSacrificialMove(fen, move) : false;
+                if (edge >= 150 && (isSac || loss <= 0)) return MOVE_CLASSES.BRILLIANT;
+                if (edge >=  80 && loss <= 10)           return MOVE_CLASSES.GREAT;
+            }
+            if (loss <=   0) return MOVE_CLASSES.BEST;
+            if (loss <=  10) return MOVE_CLASSES.EXCELLENT;
+            if (loss <=  30) return MOVE_CLASSES.GOOD;
+            if (loss <= 100) return MOVE_CLASSES.INACCURACY;
+            if (loss <= 300) return MOVE_CLASSES.MISTAKE;
+            return MOVE_CLASSES.BLUNDER;
+        }
+    };
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  §12  VISUALS
+    // ═══════════════════════════════════════════════════════════════════
+
+    const Visuals = {
+        add(move, type) {
+            if (!move) return;
+            // Clear stale highlights of same/lower priority
+            if (type==="history")  { this.removeByType("history"); this.removeByType("analysis"); }
+            else if (type==="analysis") this.removeByType("analysis");
+
+            const id = `vis-${type}-${move}`;
+            // Remove any existing entry for this exact id
+            const oldIdx = state.visuals.findIndex(v=>v.id===id);
+            if (oldIdx!==-1) this.remove(id);
+
+            // Draw the highlight once
+            this.draw(id, move);
+            state.visuals.push({id, move, type, isFading:false});
+
+            if (type==="history") {
+                // visualDuration === -1 → show nothing
+                if (settings.visualDuration===-1) { this.remove(id); return; }
+                // visualDuration === 0  → show until next move (cleared by mainLoop on FEN change)
+                if (settings.visualDuration > 0) {
+                    const ms = settings.visualDuration * 1000;
+                    if (settings.visualFadeOut) setTimeout(()=>this.fadeOut(id), ms);
+                    else                        setTimeout(()=>this.remove(id),   ms);
+                }
+                // 0 = forever-until-replaced — no timer needed, mainLoop handles cleanup
+            }
+        },
+        draw(id, move) {
+            const board = BoardAPI.getBoardEl?.(); if (!board) return;
+            // Remove any stale elements (detached or in wrong board)
+            document.querySelectorAll(`.apex-hl[data-vid="${id}"]`).forEach(e=>{
+                if(!board.contains(e)) e.remove();
+            });
+            // Don't re-draw if already correctly in board
+            if (board.querySelectorAll(`.apex-hl[data-vid="${id}"]`).length > 0) return;
+            if (settings.visualType==="arrow") { drawArrow(move,id); return; }
+            const {r,g,b}=hexToRgb(settings.highlightColor);
+            const col=a=>`rgba(${r},${g},${b},${a})`;
+            const from=move.substring(0,2), to=move.substring(2,4);
+            const flipped=BoardAPI.isFlipped?.()||false;
+            [from,to].forEach(alg=>{
+                const file=alg.charCodeAt(0)-97, rank=parseInt(alg[1])-1;
+                const left=flipped?(7-file)*12.5:file*12.5, top=flipped?rank*12.5:(7-rank)*12.5;
+                const div=document.createElement("div");
+                div.className="apex-hl"; div.dataset.vid=id;
+                if(SITE==="chesscom"){ const sqId=`${alg.charCodeAt(0)-96}${alg.charAt(1)}`; div.classList.add(`square-${sqId}`); }
+                else { div.style.left=left+"%"; div.style.top=top+"%"; }
+                const base="position:absolute;pointer-events:none!important;z-index:1000000!important;width:12.5%;height:12.5%;box-sizing:border-box;";
+                if(settings.visualType==="outline"){
+                    const glow=settings.visualOutlineGlow?`box-shadow:0 0 ${settings.visualOutlineGlowRadius}px ${col(1)},inset 0 0 ${settings.visualOutlineGlowRadius/2}px ${col(.5)}!important;`:"";
+                    div.style.cssText=base+`border:${settings.visualOutlineWidth}px solid ${col(settings.visualOutlineOpacity)}!important;${glow}`;
+                } else {
+                    div.style.cssText=base+`background:radial-gradient(closest-side,${col(settings.innerOpacity)} ${settings.gradientBias}%,${col(settings.outerOpacity)} 100%)!important;`;
+                }
+                board.appendChild(div);
+            });
+        },
+        fadeOut(id) {
+            const vis=state.visuals.find(v=>v.id===id); if(!vis)return; vis.isFading=true;
+            document.querySelectorAll(`.apex-hl[data-vid="${id}"]`).forEach(el=>{
+                el.style.setProperty("transition",`opacity ${settings.visualDuration}s linear`,"important");
+                el.style.setProperty("opacity","0","important");
+            });
+            setTimeout(()=>this.remove(id), settings.visualDuration*1000);
+        },
+        remove(id) {
+            const idx=state.visuals.findIndex(v=>v.id===id);
+            if(idx!==-1) state.visuals.splice(idx,1);
+            document.querySelectorAll(`.apex-hl[data-vid="${id}"]`).forEach(el=>el.remove());
+        },
+        removeByType(type) { [...state.visuals.filter(v=>v.type===type)].forEach(v=>this.remove(v.id)); },
+        clearAll()         { [...state.visuals].forEach(v=>this.remove(v.id)); },
+        // Called by mainLoop whenever the board FEN changes (any move made)
+        clearOnMove()      { this.removeByType("history"); this.removeByType("analysis"); PV.clear(); }
+    };
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  §13  PV ARROWS
+    // ═══════════════════════════════════════════════════════════════════
+
+    const PV = {
+        lastMoves: [],
+        _rafId: null,
+
+        update(pvMoves) {
+            this.lastMoves = pvMoves || [];
+            if (!settings.showPVArrows) { this.clear(); return; }
+            // Debounce: cancel any pending redraw, schedule one rAF
+            if (this._rafId) cancelAnimationFrame(this._rafId);
+            this._rafId = requestAnimationFrame(() => { this._rafId = null; this._redraw(); });
+        },
+
+        clear() {
+            if (this._rafId) { cancelAnimationFrame(this._rafId); this._rafId = null; }
+            document.querySelectorAll(".apex-pv-arrow").forEach(el => el.remove());
+        },
+
+        // Full clear-and-redraw — no incremental dedup (was causing ghost arrows)
+        _redraw() {
+            // Remove all existing PV arrows first
+            document.querySelectorAll(".apex-pv-arrow").forEach(el => el.remove());
+
+            const board = BoardAPI.getBoardEl?.();
+            if (!board || !settings.showPVArrows || !this.lastMoves.length) return;
+
+            const limit = Math.min(this.lastMoves.length, settings.pvDepth);
+            for (let i = 0; i < limit; i++) {
+                const move = this.lastMoves[i];
+                if (!move || move.length < 4) continue;
+                const from = move.slice(0, 2);
+                const to   = move.slice(2, 4);
+
+                let color = settings.highlightColor;
+                if (settings.pvCustomGradient) {
+                    const s2 = hexToRgb(settings.pvStartColor);
+                    const e2 = hexToRgb(settings.pvEndColor);
+                    const f  = limit === 1 ? 0 : i / (limit - 1);
+                    color = `rgb(${Math.round(s2.r+f*(e2.r-s2.r))},${Math.round(s2.g+f*(e2.g-s2.g))},${Math.round(s2.b+f*(e2.b-s2.b))})`;
+                }
+                const opacity = settings.arrowOpacity * Math.max(0.3, 1 - i * 0.18);
+                const width   = settings.arrowWidth   * Math.max(0.5, 1 - i * 0.12);
+                const label   = settings.pvShowNumbers ? i + 1 : null;
+                buildAndAppendArrow(from, to, color, opacity, width,
+                    `apex-pv-arrow-${i}`, `apex-pva-${i} apex-pv-arrow`, move.slice(0,4), label);
+            }
+        }
+    };
+
+    function arrowCoords(alg) {
+        const flipped=BoardAPI.isFlipped?.()||false;
+        const file=alg.charCodeAt(0)-97, rank=parseInt(alg[1])-1;
+        if(flipped) return {x:(7-file)*12.5+6.25,y:rank*12.5+6.25};
+        return {x:file*12.5+6.25,y:(7-rank)*12.5+6.25};
+    }
+
+    function buildAndAppendArrow(from, to, color, opacity, width, id, extraClass, moveKey, label) {
+        const board=BoardAPI.getBoardEl?.(); if(!board)return;
+        const s=arrowCoords(from), e=arrowCoords(to);
+        const dx=e.x-s.x, dy=e.y-s.y, len=Math.sqrt(dx*dx+dy*dy);
+        if(!len)return;
+        const sc=width/15, hL=4*sc, hW=3*sc, lW=1.1*sc;
+        const ux=dx/len, uy=dy/len, px=-uy, py=ux;
+        const eX=e.x-ux*hL, eY=e.y-uy*hL;
+        const ns="http://www.w3.org/2000/svg";
+        const svg=document.createElementNS(ns,"svg");
+        svg.setAttribute("class",(extraClass||"")+" "+id);
+        if(moveKey)svg.dataset.move=moveKey;
+        svg.style.cssText="position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;z-index:900;";
+        svg.setAttribute("viewBox","0 0 100 100");
+        const line=document.createElementNS(ns,"line");
+        line.setAttribute("x1",s.x);line.setAttribute("y1",s.y);line.setAttribute("x2",eX);line.setAttribute("y2",eY);
+        line.setAttribute("stroke",color);line.setAttribute("stroke-width",lW);
+        line.setAttribute("stroke-opacity",opacity);line.setAttribute("stroke-linecap","round");
+        const poly=document.createElementNS(ns,"polygon");
+        poly.setAttribute("points",`${e.x},${e.y} ${eX+px*(hW/2)},${eY+py*(hW/2)} ${eX-px*(hW/2)},${eY-py*(hW/2)}`);
+        poly.setAttribute("fill",color);poly.setAttribute("fill-opacity",opacity);
+        svg.appendChild(line);svg.appendChild(poly);
+        if(label!=null){
+            const mx=(s.x+eX)/2, my=(s.y+eY)/2;
+            const txt=document.createElementNS(ns,"text");
+            txt.setAttribute("x",mx);txt.setAttribute("y",my);txt.setAttribute("dy","0.35em");
+            txt.setAttribute("text-anchor","middle");txt.setAttribute("fill","#fff");
+            txt.setAttribute("font-size","2.5");txt.setAttribute("font-weight","bold");
+            txt.setAttribute("stroke","#000");txt.setAttribute("stroke-width","0.12");
+            txt.textContent=label;svg.appendChild(txt);
+        }
+        board.appendChild(svg);
+    }
+
+    function drawArrow(move, id) {
+        buildAndAppendArrow(move.substring(0,2),move.substring(2,4),
+            settings.highlightColor,settings.arrowOpacity,settings.arrowWidth,id,"apex-hl");
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  §14  ENGINE CORE
+    // ═══════════════════════════════════════════════════════════════════
+
+    // ── 14a. Local SF10 ──────────────────────────────────────────────
+
+    function loadLocalEngine() {
+        if (state.localEngine) return;
+        try {
+            const src = GM_getResourceText("stockfish10");
+            if (!src) throw new Error("stockfish10 resource missing");
+            const blob = new Blob([src],{type:"application/javascript"});
+            state.localEngine = new Worker(URL.createObjectURL(blob));
+            state.localEngine.onmessage = handleLocalMessage;
+            state.localEngine.onerror   = e => handleError("Local Engine", e);
+            const mpv = Math.max(1,Math.min(3,settings.multiPVCount||1));
+            ["ucinewgame","isready",
+             `setoption name MultiPV value ${mpv}`,
+             `setoption name Contempt value ${settings.contempt}`
+            ].forEach(c=>state.localEngine.postMessage(c));
+            state.currentLocalMultiPV = mpv;
+            engineHealth.local = "ok";
+            updateEngineHealthUI();
+        } catch(e) { engineHealth.local="down"; handleError("Engine Load",e); }
+    }
+
+    // ── 14b. Master analyze dispatcher ──────────────────────────────
+
+    function analyze(depth, fenOverride=null, isRetry=false) {
+        depth = depth ?? getAdaptiveDepth();
+        if (state.isThinking && !fenOverride && !isRetry) return;
+        const raw = fenOverride || sanitizeFEN(BoardAPI.getFEN?.());
+        if (!raw) return;
+        if (!fenOverride) state.positionBeforeMove = raw;
+        state.lastRawFEN        = raw;
+        state.lastSentFEN       = raw;
+        if (!fenOverride) state.lastSanitizedBoardFEN = raw;
+        if (!fenOverride) state._moveFired = false; // only reset for real (our-turn) analysis
+        state._isPreAnalysis    = !!fenOverride;   // track whether this is pre-analysis
+        state._ourTurnFEN       = fenOverride ? state._ourTurnFEN : raw; // remember our-turn FEN
+        state.isThinking        = true;
+        state.analysisStartTime = performance.now();
+        state.multiPVData       = {};
+        state.cascadeStage      = 0;
+        const minMs = settings.minDelay * 1000, maxMs = settings.maxDelay * 1000;
+        const delay = Math.random() * (maxMs - minMs) + minMs;
+        state.moveTargetTime   = performance.now() + delay;
+        state.calculatedDelay  = (delay/1000).toFixed(2);
+        updateUI();
+
+        // Watchdog: if isThinking is still true after 20s, something hung — reset.
+        if (state._watchdogTimer) clearTimeout(state._watchdogTimer);
+        state._watchdogTimer = setTimeout(() => {
+            if (state.isThinking) {
+                state.isThinking     = false;
+                state._isPreAnalysis = false;
+                state.lastSanitizedBoardFEN = ""; // allow retry
+                state.lastMoveResult = "⚠️ Engine timeout — retrying…";
+                updateUI();
+            }
+        }, 8000);
+
+        const mode = settings.engineMode;
+        if      (mode==="sf18")    analyzeSF18(raw, depth, isRetry);
+        else if (mode==="sf17")    analyzeSF17(raw, depth);
+        else if (mode==="lichess") analyzeLichessDB(raw, Math.max(1,Math.min(5,settings.multiPVCount)));
+        else if (mode==="local")   analyzeLocal(raw, depth);
+        else                       cascadeAnalyze(raw, depth, 0); // auto
+    }
+
+    // ── 14c. SF18 Cloud (chess-api.com) ─────────────────────────────
+
+    function analyzeSF18(fen, depth, isRetry=false) {
+        depth = Math.min(depth, 18);
+        const payload = {
+            fen, depth,
+            maxThinkingTime: Math.min(settings.maxThinkingTime, 2000),
+            taskId: Math.random().toString(36).substring(7)
+        };
+        if (settings.searchMoves.trim()) payload.searchmoves = settings.searchMoves.trim();
+        state.lastPayload = `POST chess-api.com/v1\n${JSON.stringify(payload,null,2)}`;
+        setStatus("☁️ SF18 Cloud…");
+        state.currentCloudRequest = GM_xmlhttpRequest({
+            method:"POST", url:"https://chess-api.com/v1",
+            headers:{"Content-Type":"application/json"},
+            data:JSON.stringify(payload), timeout:12000,
+            onload:   res => handleSF18Response(res, fen, depth, isRetry),
+            onerror:  ()  => { engineHealth.sf18="down"; triggerFallback("sf18"); },
+            ontimeout:()  => { engineHealth.sf18="warn"; triggerFallback("sf18"); },
+        });
+    }
+
+    function handleSF18Response(res, sentFEN, depth, isRetry) {
+        state.lastResponse = res.responseText;
+        if (res.responseText.includes("HIGH_USAGE") || res.status===429) {
+            engineHealth.sf18="warn"; triggerFallback("sf18"); return;
+        }
+        try {
+            if (res.status!==200) throw new Error(`HTTP ${res.status}`);
+            const raw=JSON.parse(res.responseText);
+            const result=Array.isArray(raw)?raw[0]:raw;
+            if (!result||result.error||result.status==="error") {
+                const e2=result?.error||result?.message||"?";
+                if (e2.includes("HIGH_USAGE")){engineHealth.sf18="warn";triggerFallback("sf18");return;}
+                if ((e2.includes("FEN")||e2.includes("VALIDATION"))&&!isRetry){
+                    const p=sentFEN.split(" "); if(p.length>=4&&p[3]!=="-"){p[3]="-";analyze(depth,p.join(" "),true);return;}
+                }
+                engineHealth.sf18="warn"; triggerFallback("sf18"); return;
+            }
+            if (result.move||result.bestmove) {
+                engineHealth.sf18="ok";
+                // (Stale check removed — handled by FEN-change abort in mainLoop)
+                const dur=((performance.now()-state.analysisStartTime)/1000).toFixed(2);
+                state.isThinking=false;
+                processBestMove(result.move||result.bestmove,result.eval,result.mate,result.continuationArr,result.winChance,dur,depth,true);
+            } else { engineHealth.sf18="warn"; triggerFallback("sf18"); }
+        } catch(e) { engineHealth.sf18="warn"; triggerFallback("sf18"); }
+        updateEngineHealthUI(); updateUI();
+    }
+
+    // ── 14d. SF17 Cloud (stockfish.online) ──────────────────────────
+
+    function analyzeSF17(fen, depth) {
+        depth = Math.min(depth, 15);
+        const url = `https://stockfish.online/api/s/v2.php?fen=${encodeURIComponent(fen)}&depth=${depth}&mode=bestmove`;
+        state.lastPayload = `GET ${url}`;
+        setStatus("🌤 SF17 Cloud…");
+        state.currentCloudRequest = GM_xmlhttpRequest({
+            method:"GET", url, timeout:18000,
+            onload:   res => handleSF17Response(res),
+            onerror:  ()  => { engineHealth.sf17="down"; triggerFallback("sf17"); },
+            ontimeout:()  => { engineHealth.sf17="warn"; triggerFallback("sf17"); },
+        });
+    }
+
+    function handleSF17Response(res) {
+        state.isThinking=false; state.lastResponse=res.responseText;
+        try {
+            if (res.status!==200) throw new Error(`HTTP ${res.status}`);
+            const d=JSON.parse(res.responseText);
+            if (!d.success||!d.bestmove){engineHealth.sf17="warn";triggerFallback("sf17");return;}
+            const best=d.bestmove.split(" ")[1]||d.bestmove;
+            const dur=((performance.now()-state.analysisStartTime)/1000).toFixed(2);
+            engineHealth.sf17="ok";
+            // Don't process if board changed while waiting
+            if (res.requestFEN && res.requestFEN.split(" ")[0] !== state.lastSentFEN.split(" ")[0]) {
+                state.isThinking=false; updateUI(); return;
+            }
+            processBestMove(best,d.evaluation,d.mate,d.continuation?d.continuation.split(" "):null,null,dur,null,true);
+        } catch(e) { engineHealth.sf17="warn"; triggerFallback("sf17"); }
+        updateEngineHealthUI(); updateUI();
+    }
+
+    // ── 14e. Lichess Cloud Eval DB ───────────────────────────────────
+    // Uses Lichess's free cloud eval API — can return depth 40-60+ for
+    // popular positions. Instant results from their database.
+
+    function analyzeLichessDB(fen, multiPv=1) {
+        const url = `https://lichess.org/api/cloud-eval?fen=${encodeURIComponent(fen)}&multiPv=${multiPv}`;
+        state.lastPayload = `GET ${url}`;
+        setStatus("🗄 Lichess DB…");
+        state.currentCloudRequest = GM_xmlhttpRequest({
+            method:"GET", url,
+            headers:{"Accept":"application/json"},
+            timeout:6000,
+            onload: res => {
+                state.lastResponse = res.responseText;
+                try {
+                    if (res.status===404){engineHealth.lichess="warn";triggerFallback("lichess");return;}
+                    if (res.status!==200) throw new Error(`HTTP ${res.status}`);
+                    const d = JSON.parse(res.responseText);
+                    if (!d.pvs||!d.pvs.length){engineHealth.lichess="warn";triggerFallback("lichess");return;}
+                    // Populate multiPV data
+                    d.pvs.forEach((pv,i)=>{
+                        const moves = pv.moves ? pv.moves.split(" ") : [];
+                        const evalCP  = pv.cp !== undefined ? pv.cp : null;
+                        const mate    = pv.mate !== undefined ? pv.mate : null;
+                        const evalStr = evalCP !== null ? (evalCP/100).toFixed(2) : null;
+                        state.multiPVData[i+1] = { eval:evalStr, mate, pv:pv.moves||"", move:moves[0] };
+                        if (i===1 && evalCP!==null) state.secondBestEvalCP = evalCP;
+                    });
+                    const pv1 = d.pvs[0];
+                    const moves1 = pv1.moves ? pv1.moves.split(" ") : [];
+                    const best   = moves1[0];
+                    if (!best){engineHealth.lichess="warn";triggerFallback("lichess");return;}
+                    const evalCP  = pv1.cp !== undefined ? pv1.cp : null;
+                    const mate    = pv1.mate !== undefined ? pv1.mate : null;
+                    const evalStr = evalCP !== null ? (evalCP/100).toFixed(2) : null;
+                    const dur     = ((performance.now()-state.analysisStartTime)/1000).toFixed(2);
+                    engineHealth.lichess="ok";
+                    state.isThinking=false;
+                    processBestMove(best, evalStr, mate, moves1, null, dur, d.depth, true);
+                } catch(e) { engineHealth.lichess="warn"; triggerFallback("lichess"); }
+                updateEngineHealthUI(); updateUI();
+            },
+            onerror:  ()=>{ engineHealth.lichess="down"; triggerFallback("lichess"); },
+            ontimeout:()=>{ engineHealth.lichess="warn"; triggerFallback("lichess"); },
+        });
+    }
+
+    // ── 14f. Auto-Cascade: SF18 → SF17 → Lichess DB → SF10 Local ────
+
+    const CASCADE_ORDER = ["sf18","sf17","lichess","local"];
+
+    function cascadeAnalyze(fen, depth, stage) {
+        if (stage >= CASCADE_ORDER.length) {
+            if (state._watchdogTimer) { clearTimeout(state._watchdogTimer); state._watchdogTimer = null; }
+            state.isThinking = false;
+            state._isPreAnalysis = false;
+            state.lastMoveResult = "❌ All engines failed — retrying in 4s";
+            updateUI();
+            // Backoff retry — clear lastSanitizedBoardFEN after a delay
+            // so mainLoop doesn't hammer APIs in a tight loop
+            setTimeout(() => {
+                if (!state.isThinking) {
+                    state.lastSanitizedBoardFEN = "";
+                }
+            }, 4000);
+            return;
+        }
+        state.cascadeStage = stage;
+        const eng = CASCADE_ORDER[stage];
+        if      (eng==="sf18")    analyzeSF18(fen, depth, false);
+        else if (eng==="sf17")    analyzeSF17(fen, depth);
+        else if (eng==="lichess") analyzeLichessDB(fen, Math.max(1,Math.min(5,settings.multiPVCount)));
+        else                      analyzeLocal(fen, depth);
+    }
+
+    function triggerFallback(failedEngine) {
+        if (state._watchdogTimer) { clearTimeout(state._watchdogTimer); state._watchdogTimer = null; }
+        // In auto mode, try next cascade stage
+        if (settings.engineMode==="auto") {
+            const nextStage = state.cascadeStage + 1;
+            if (nextStage < CASCADE_ORDER.length) {
+                cascadeAnalyze(state.lastSentFEN, settings.depth, nextStage);
+                return;
+            }
+        }
+        // Otherwise switch to local as last resort
+        state.isThinking = false;
+        if (settings.engineMode!=="local") {
+            state.lastMoveResult = `⚠️ ${failedEngine.toUpperCase()} failed → SF10 Local`;
+            setStatus(`⚠️ Falling back to SF10…`);
+        }
+        loadLocalEngine();
+        if (state.lastSentFEN) analyzeLocal(state.lastSentFEN, Math.min(settings.depth,15));
+        updateEngineHealthUI(); updateUI();
+    }
+
+    // ── 14g. SF10 Local Worker ───────────────────────────────────────
+
+    function analyzeLocal(fen, depth) {
+        if (!state.localEngine) loadLocalEngine();
+        if (!state.localEngine) return;
+        const mpv = Math.max(1,Math.min(3,settings.multiPVCount||1));
+        if (mpv!==state.currentLocalMultiPV||!state.localConfigSent) {
+            state.localEngine.postMessage(`setoption name MultiPV value ${mpv}`);
+            state.localEngine.postMessage(`setoption name Contempt value ${settings.contempt}`);
+            state.currentLocalMultiPV = mpv; state.localConfigSent = true;
+        }
+        state.localEval=null; state.localMate=null; state.localPV=null; state.localDepth=null;
+        state.multiPVData={};
+        const d = Math.min(depth, 25);
+        const cmds = [`position fen ${fen}`,`go depth ${d}`];
+        state.lastPayload = `SF10 Worker:\n${cmds.join("\n")}`;
+        setStatus("⚙️ SF10 Local…");
+        cmds.forEach(c=>state.localEngine.postMessage(c));
+    }
+
+    function handleLocalMessage(e) {
+        const msg = e.data;
+        if (typeof msg!=="string") return;
+        state.lastResponse = (state.lastResponse.length>1000?"…"+state.lastResponse.slice(-900):state.lastResponse)+"\n"+msg;
+
+        if (msg.startsWith("info")&&msg.includes("depth")&&msg.includes("score")) {
+            const depthM=msg.match(/depth (\d+)/);
+            const scoreM=msg.match(/score (cp|mate) (-?\d+)/);
+            const pvM   =msg.match(/ pv (.*)/);
+            const mpvM  =msg.match(/multipv (\d+)/);
+            if (!depthM||!scoreM) return;
+            const depth=depthM[1], mpvIdx=mpvM?parseInt(mpvM[1]):1;
+            let val=parseInt(scoreM[2]); const type=scoreM[1];
+            const side=(state.lastSentFEN.split(" ")[1]||"w");
+            if (side==="b") val=-val;
+            const pv=pvM?pvM[1].trim():"";
+            if (type==="mate") state.multiPVData[mpvIdx]={mate:val,eval:null,pv,move:pv.split(" ")[0]};
+            else { const ep=(val/100).toFixed(2); state.multiPVData[mpvIdx]={eval:ep,mate:null,pv,move:pv.split(" ")[0]}; }
+            if (mpvIdx===1) {
+                if (type==="mate"){state.localMate=val;state.localEval=null;}
+                else{state.localMate=null;state.localEval=(val/100).toFixed(2);}
+                state.localPV=pv; state.localDepth=depth;
+                if (pv) {
+                    if (!state._isPreAnalysis) {
+                        state.currentPV = pv.split(" "); PV.update(state.currentPV);
+                    } else {
+                        state.preAnalysisPV = pv.split(" ");
+                    }
+                }
+                if (state.multiPVData[2]) {
+                    const d2=state.multiPVData[2];
+                    state.secondBestEvalCP=d2.mate!==null?(d2.mate>0?30000:-30000):(parseFloat(d2.eval)*100);
+                }
+                EvalBar.update(state.localEval, state.localMate);
+                const scoreTxt=type==="mate"?(val<0?"-M":"M")+Math.abs(val):(val>0?"+":"")+((val/100).toFixed(2));
+                const numericVal = type==="mate"?val:(val/100);
+                const statusD=getEvalStatusData(numericVal,type==="mate");
+                const wp=Math.max(3,Math.min(97,EvalBar.evalToWinProb(type==="mate"?0:val,type==="mate",val)));
+                const dur=((performance.now()-state.analysisStartTime)/1000).toFixed(2);
+                if(pv && !state._isPreAnalysis) {
+                    Visuals.add(pv.split(" ")[0],"analysis");
+                    state.lastMoveResult=`⏳ D${depth}: <b style="color:var(--ap)">${pv.split(" ")[0]}</b>`;
+                }
+                state.lastLiveResult = buildAnalysisHTML(scoreTxt, statusD, dur, wp, `D${depth}`, false);
+                updateUI();
+            }
+        }
+
+        if (msg.startsWith("bestmove")) {
+            state.isThinking=false;
+            const best=msg.split(" ")[1];
+            if (best&&best!=="(none)") {
+                const dur=((performance.now()-state.analysisStartTime)/1000).toFixed(2);
+                const pv = state.localPV ? state.localPV.split(" ") : null;
+                if (state._isPreAnalysis) {
+                    // Store pre-analysis result separately — don't affect currentBestMove
+                    state.preAnalysisBestMove = best;
+                    state.preAnalysisPV       = pv;
+                    state._isPreAnalysis      = false;
+                } else {
+                    processBestMove(best, state.localEval, state.localMate, pv, null, dur, state.localDepth, true);
+                }
+            } else if (!state._isPreAnalysis) {
+                state.lastMoveResult="⚠️ No legal moves";
+            }
+            state._isPreAnalysis = false;
+            updateUI();
+        }
+    }
+
+    // ── 14h. Process result ─────────────────────────────────────────
+
+    function processBestMove(best, evalScore, mate, pvArr, winChance, dur, depth, isFinal=false) {
+        // Clear watchdog — we got a result
+        if (state._watchdogTimer) { clearTimeout(state._watchdogTimer); state._watchdogTimer = null; }
+
+        // Note: stale check removed — DOM FEN can differ from sent FEN during
+        // Lichess piece animations, causing false positives. The FEN-change
+        // abort in mainLoop already handles the real stale case.
+
+        // For pre-analysis, store result separately so it doesn't get
+        // accidentally used as our move via triggerAutoMove
+        if (state._isPreAnalysis) {
+            state.preAnalysisBestMove = best;
+            state.preAnalysisPV       = pvArr || (best ? [best] : []);
+        } else {
+            state.currentBestMove = best;
+            state.currentPV       = pvArr || (best ? [best] : []);
+        }
+        // isForOurTurn: true when this is a real analysis of our actual turn position
+        // (not a pre-analysis with fenOverride, which points to opponent's position)
+        // isForOurTurn: true iff this analysis was for our actual turn position
+        const isForOurTurn = !state._isPreAnalysis;
+        const analyzedFEN  = state.lastSentFEN;
+
+        if (isFinal && isForOurTurn) {
+            Visuals.add(best,"history"); PV.clear();
+            // Grade the last move (the one that led to this position)
+            // prevEvalCP = eval of previous "our turn" position (white-perspective CP)
+            if (state.prevEvalCP !== null) {
+                const newCP = (mate!==null&&mate!==undefined&&mate!==0)
+                    ? (mate>0?30000:-30000)
+                    : (evalScore!==null&&evalScore!==undefined ? parseFloat(evalScore)*100 : 0);
+                // movedSide: who just moved to reach this position?
+                // If it's now white's turn, black just moved; if black's turn, white moved.
+                const movedSide = (analyzedTurn==="w") ? 2 : 1;
+                const isMateMove = (mate!==null&&mate!==undefined&&mate!==0);
+                const isBookMove = !!detectOpening(analyzedFEN);
+                state.lastMoveQuality = MoveQuality.grade(state.prevEvalCP, newCP, movedSide, {
+                    isTopMove:false, secondBestCP:null,
+                    isMate:isMateMove, prevWasMate:state.prevWasMate,
+                    fen:null, move:null, isBookMove
+                });
+                if (state.lastMoveQuality.sound) Sound.play(state.lastMoveQuality.sound);
+                else Sound.play("found");
+            } else {
+                Sound.play("found");
+            }
+        } else if (isFinal && !isForOurTurn) {
+            // Pre-analysis result — show as analysis highlight, not history
+            Visuals.add(best, "analysis"); PV.update(state.currentPV);
+        } else {
+            // Mid-analysis update (local engine depth steps)
+            Visuals.add(best,"analysis"); PV.update(state.currentPV);
+        }
+
+        let scoreTxt="", isMate=false, numericVal=0, evalForBar=null, mateForBar=null;
+        if (mate!==null&&mate!==undefined&&mate!==0) {
+            isMate=true; numericVal=mate; mateForBar=mate;
+            scoreTxt=(mate<0?"-M":"M")+Math.abs(mate);
+        } else if (evalScore!==undefined&&evalScore!==null) {
+            const sc=parseFloat(evalScore); numericVal=sc; evalForBar=sc;
+            scoreTxt=(sc>0?"+":"")+sc;
+        }
+        EvalBar.update(evalForBar, mateForBar);
+
+        // Push to eval history (every analysis, both turns — gives a smooth graph)
+        const cpForGraph = isMate?(mateForBar>0?3000:-3000):(evalForBar!==null?evalForBar*100:0);
+        state.evalHistory.push({ cp: cpForGraph, mate: mateForBar });
+        if (state.evalHistory.length>50) state.evalHistory.shift();
+
+        // Only update eval history when this is our-turn analysis (not pre-analysis)
+        if (isForOurTurn) {
+            state.prevEvalCP  = isMate?(mateForBar>0?30000:-30000):(evalForBar!==null?evalForBar*100:state.prevEvalCP);
+            state.prevWasMate = isMate && mateForBar>0;
+            state.prevBestMove = best;
+        }
+
+        const statusD=getEvalStatusData(numericVal,isMate);
+        const wp=Math.max(3,Math.min(97,EvalBar.evalToWinProb(isMate?0:numericVal*100,isMate,isMate?mate:0)));
+        const infoLabel=winChance?`${Math.round(winChance)}%`:(depth?`D${depth}`:"");
+
+        state.lastMoveResult=`✅ <b style="color:var(--ap)">${best}</b>  <span style="color:${statusD.color};font-size:0.88em;">${scoreTxt}</span>`;
+        state.lastLiveResult=buildAnalysisHTML(scoreTxt,statusD,dur,wp,infoLabel,isFinal);
+
+        if (settings.autoMove && isFinal) {
+            triggerAutoMove();
+        }
+    }
+
+    function triggerAutoMove() {
+        if (!state.currentBestMove) return;
+        if (!settings.autoMove) return;
+        if (state._moveFired) return;          // already scheduled for this position
+        state._moveFired = true;
+
+        const move = state.currentBestMove;
+        const wait = Math.max(0, state.moveTargetTime - performance.now());
+
+        setTimeout(() => {
+            // Final sanity: move must still be the intended move
+            if (!move || state.currentBestMove !== move) return;
+            BoardAPI.makeMove?.(move);
+            // Lichess: click the "Confirm move" button if it appears
+            if (SITE === "lichess") {
+                setTimeout(() => LichessAdapter._confirmMove(), 600);
+            }
+        }, wait);
+    }
+
+    function setStatus(txt) {
+        if (state.ui.liveOutput) state.ui.liveOutput.innerHTML=
+            `<div style="color:#666;font-style:italic;padding:6px;">${txt}</div>`;
+    }
+
+    function handleError(type, err) {
+        if (state._watchdogTimer) { clearTimeout(state._watchdogTimer); state._watchdogTimer = null; }
+        state.isThinking=false;
+        state._isPreAnalysis=false;
+        state.lastResponse=`${type}: ${err?.message||err}`;
+        state.lastMoveResult=`❌ ${type}`;
+        updateUI();
+    }
+
+    // ─── Eval status text ─────────────────────────────────────────────
+
+    function getEvalStatusData(val, isMate) {
+        const pa=state.playingAs||1, rel=pa===2?-val:val;
+        if (isMate)  return rel>0?{text:"Forced Mate",color:"#00e676"}:{text:"Mated",color:"#ff5252"};
+        if (rel> 3)  return {text:"Winning",          color:"#00e676"};
+        if (rel> 1.5)return {text:"Clear Advantage",  color:"#55ff55"};
+        if (rel> 0.5)return {text:"Advantage",        color:"#a6e3a1"};
+        if (rel> .25)return {text:"Slight Edge",      color:"#aaffaa"};
+        if (rel>-.25)return {text:"Equal",             color:"#aaaaaa"};
+        if (rel>-.5) return {text:"Slight Disadvantage",color:"#ffaaaa"};
+        if (rel>-1.5)return {text:"Disadvantage",     color:"#ff7777"};
+        if (rel>-3)  return {text:"Clear Disadvantage",color:"#ff4444"};
+        return              {text:"Losing",            color:"#ff5252"};
+    }
+
+    // ─── Build Analysis HTML ─────────────────────────────────────────
+
+    function buildMultiPVHtml() {
+        const keys=Object.keys(state.multiPVData).sort((a,b)=>+a-+b);
+        if(keys.length<=1)return "";
+        let h=`<div style="margin-top:7px;border-top:1px solid #2a2a45;padding-top:5px;">`;
+        keys.forEach(k=>{
+            const d=state.multiPVData[k]; if(!d)return;
+            const sc=d.mate!=null?(d.mate<0?"-M":"M")+Math.abs(d.mate):(parseFloat(d.eval)>=0?"+":"")+parseFloat(d.eval).toFixed(2);
+            const col=k==="1"?"var(--ap)":k==="2"?"#40c4ff":"#666";
+            const rest=d.pv?d.pv.split(" ").slice(1,4).join(" "):"";
+            h+=`<div style="display:flex;gap:6px;align-items:center;margin-bottom:2px;font-size:0.78em;">
+                <span style="color:#444;min-width:18px;">#${k}</span>
+                <span style="font-weight:700;color:${col};font-family:monospace;">${d.move||"?"}</span>
+                <span style="color:#888;">${sc}</span>
+                <span style="color:#333;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${rest}</span>
+            </div>`;
+        });
+        return h+"</div>";
+    }
+
+    function buildAnalysisHTML(scoreTxt, statusD, dur, wp, infoLabel, isFinal) {
+        const openHtml = (settings.showOpeningName&&state.openingName)
+            ? `<div style="font-size:0.73em;color:#555;margin-top:4px;padding-top:4px;border-top:1px solid #1e1e30;">📖 ${state.openingName}</div>` : "";
+        const qualHtml = (isFinal&&state.lastMoveQuality&&settings.showMoveQuality)
+            ? buildQualityBadge(state.lastMoveQuality) : "";
+        const pvStr=(state.currentPV||[]).join(" ")||"N/A";
+        const wpHtml = settings.showWinProb
+            ? `<div style="margin-top:6px;">
+                <div style="display:flex;height:7px;border-radius:4px;overflow:hidden;background:#1a1a2e;">
+                    <div style="width:${wp.toFixed(1)}%;background:linear-gradient(90deg,#00e676,#e8e6e1);transition:width .4s;"></div>
+                </div>
+                <div style="display:flex;justify-content:space-between;font-size:0.68em;color:#555;margin-top:2px;">
+                    <span>⬜ ${wp.toFixed(0)}%</span><span>${(100-wp).toFixed(0)}% ⬛</span>
+                </div></div>` : "";
+        const graphHtml = `<div style="margin-top:6px;padding:2px 0;">${buildEvalGraphSVG()}</div>`;
+        return `<style>
+            @keyframes apexPop{0%{transform:scale(1.15);opacity:.7}100%{transform:scale(1);opacity:1}}
+            @keyframes apexPulse{0%,100%{opacity:1}50%{opacity:.6}}
+        </style>
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+            <div style="display:flex;align-items:baseline;gap:8px;">
+                <span style="font-size:1.3em;font-weight:800;color:${statusD.color};font-family:'Courier New',monospace;">${scoreTxt}</span>
+                <span style="font-size:0.78em;color:${statusD.color};opacity:.85;">${statusD.text}</span>
+            </div>
+            <div style="font-size:0.68em;color:#444;">${infoLabel||""}${infoLabel?" · ":""}${dur}s</div>
+        </div>
+        ${wpHtml}${openHtml}${qualHtml}
+        <div style="margin-top:6px;font-size:0.78em;color:#3a3a5a;word-break:break-all;line-height:1.4;">
+            <span style="color:#2d2d4a;">PV:</span> <span style="color:#505080;">${pvStr}</span>
+        </div>
+        ${buildMultiPVHtml()}${graphHtml}`;
+    }
+
+    function buildQualityBadge(q) {
+        return `<div style="display:inline-flex;align-items:center;gap:6px;margin-top:6px;padding:4px 12px 4px 8px;
+            border-radius:20px;background:${q.color}14;border:1px solid ${q.color}44;
+            box-shadow:0 0 10px ${q.glow||q.color+"33"};animation:apexPop .4s ease-out;">
+            <span style="font-size:1.1em;">${q.emoji}</span>
+            <span style="font-weight:700;color:${q.color};font-size:0.9em;">${q.name}</span>
+            <span style="color:${q.color};font-family:monospace;font-weight:900;font-size:0.88em;">${q.badge}</span>
+        </div>`;
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  §15  AUTO QUEUE & GAME DETECTION
+    // ═══════════════════════════════════════════════════════════════════
+
+    function toggleAutoQueue() {
+        if (state.newGameObserver){state.newGameObserver.disconnect();state.newGameObserver=null;}
+        if (state.queueTimeout)   {clearTimeout(state.queueTimeout);state.queueTimeout=null;}
+        if (!settings.autoQueue) return;
+        state.newGameObserver = new MutationObserver(()=>{
+            const btn = Array.from(document.querySelectorAll("button")).find(b=>{
+                const t=b.innerText.toLowerCase();
+                return (t.includes("new")||t.includes("rematch"))&&!t.includes("cancel")&&b.offsetParent;
+            });
+            if (btn&&!state.queueTimeout) {
+                state.queueTimeout=setTimeout(()=>{btn.click();state.queueTimeout=null;},180);
+            }
+        });
+        state.newGameObserver.observe(document.body,{childList:true,subtree:true});
+    }
+
+    function checkForGameOver() {
+        if (!settings.enableHistory) return;
+        const resultEl=document.querySelector(".game-result-component,.game-over-modal-content,.daily-game-footer-game-over,.result-wrap");
+        if (resultEl) {
+            if (state.hasSavedCurrentGameResult) return;
+            const fen=sanitizeFEN(BoardAPI.getFEN?.()), pa=state.playingAs;
+            const color=pa===2?"Black":"White";
+            const myTime=document.querySelector(".rclock-bottom .time,.clock-bottom .clock-time-monospace")?.innerText||"N/A";
+            const oppTime=document.querySelector(".rclock-top .time,.clock-top .clock-time-monospace")?.innerText||"N/A";
+            let result="Draw";
+            const txt=(resultEl.innerText||"").toLowerCase();
+            if (resultEl.classList.contains("game-result-win")||txt.includes("you won")) result="Win";
+            else if (resultEl.classList.contains("game-result-loss")||txt.includes("you lost")) result="Loss";
+            else if (pa===1&&txt.includes("white won")) result="Win";
+            else if (pa===1&&txt.includes("black won")) result="Loss";
+            else if (pa===2&&txt.includes("black won")) result="Win";
+            else if (pa===2&&txt.includes("white won")) result="Loss";
+            state.history.push({date:new Date().toLocaleString(),site:state.siteLabel,color,result,fen,myTime,oppTime,id:Date.now()});
+            if (state.history.length>200) state.history.shift();
+            GM_setValue("apex_history",state.history);
+            state.hasSavedCurrentGameResult=true;
+            if (state.ui.histModal?.style.display!=="none") renderHistory();
+        } else { state.hasSavedCurrentGameResult=false; }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  §16  HISTORY & PGN
+    // ═══════════════════════════════════════════════════════════════════
+
+    function exportPGN() {
+        if (!state.history.length){alert("No history.");return;}
+        const pgn=state.history.map(item=>{
+            const r=item.result==="Win"?(item.color==="White"?"1-0":"0-1"):item.result==="Loss"?(item.color==="White"?"0-1":"1-0"):"1/2-1/2";
+            return `[Event "Online Game"]\n[Site "${item.site||"?"}"]\n[Date "${item.date}"]\n[White "${item.color==="White"?"You":"Opp"}"]\n[Black "${item.color==="Black"?"You":"Opp"}"]\n[Result "${r}"]\n[FEN "${item.fen}"]\n\n*\n`;
+        }).join("\n\n");
+        const a=document.createElement("a");
+        a.href=URL.createObjectURL(new Blob([pgn],{type:"application/x-chess-pgn"}));
+        a.download="apex_games.pgn";a.click();
+    }
+
+    function drawFenBoard(fen) {
+        const rows=fen.split(" ")[0].split("/");
+        let html='<div class="apex-fenboard">';
+        for(let r=0;r<8;r++){
+            let arr=[];
+            for(const c of rows[r]){if(!isNaN(c))for(let k=0;k<+c;k++)arr.push("");else arr.push(c);}
+            for(let c=0;c<8;c++){
+                const pc=arr[c],isDark=(r+c)%2===1;
+                const bg=pc?`style="background-image:url('${PIECE_IMGS[pc]}')"` : "";
+                html+=`<div class="apex-fensq ${isDark?"dk":"lt"}" ${bg}></div>`;
+            }
+        }
+        return html+"</div>";
+    }
+
+    function renderHistory() {
+        if (!state.ui.histBody) return;
+        state.ui.histBody.innerHTML="";
+        if (!state.history.length) {
+            state.ui.histBody.innerHTML='<tr><td colspan="7" style="padding:22px;text-align:center;color:#444;">No games recorded yet.</td></tr>';
+            return;
+        }
+        [...state.history].reverse().forEach((item,idx)=>{
+            const tr=document.createElement("tr");
+            const rc=item.result==="Win"?"hist-win":item.result==="Loss"?"hist-loss":"hist-draw";
+            tr.innerHTML=`
+                <td>${item.date}</td>
+                <td><span class="site-badge">${item.site||"?"}</span></td>
+                <td style="font-weight:700;color:${item.color==="White"?"#e8e6e1":"#888"};">${item.color}</td>
+                <td class="${rc}">${item.result}</td>
+                <td style="color:#555;">${item.myTime} / ${item.oppTime}</td>
+                <td class="hist-fen" data-fen="${item.fen}">${item.fen.substring(0,22)}…</td>
+                <td><button class="btn-del" data-idx="${state.history.length-1-idx}">✕</button></td>`;
+            state.ui.histBody.appendChild(tr);
+        });
+        document.querySelectorAll(".btn-del").forEach(btn=>{
+            btn.onclick=e=>{const i=parseInt(e.target.dataset.idx);state.history.splice(i,1);GM_setValue("apex_history",state.history);renderHistory();};
+        });
+        document.querySelectorAll(".hist-fen").forEach(el=>{
+            el.onmouseenter=e=>{
+                const fen=e.target.getAttribute("data-fen");
+                if (fen&&state.ui.fenTooltip){
+                    state.ui.fenTooltip.innerHTML=drawFenBoard(fen);
+                    state.ui.fenTooltip.style.display="block";
+                    const r=e.target.getBoundingClientRect();
+                    let l=r.left+20,t=r.bottom+5;
+                    if(l+260>window.innerWidth)l=window.innerWidth-270;
+                    if(t+260>window.innerHeight)t=r.top-270;
+                    state.ui.fenTooltip.style.left=l+"px";state.ui.fenTooltip.style.top=t+"px";
+                }
+            };
+            el.onmouseleave=()=>{if(state.ui.fenTooltip)state.ui.fenTooltip.style.display="none";};
+        });
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  §17  KEYBOARD SHORTCUTS
+    // ═══════════════════════════════════════════════════════════════════
+
+    let _miniToggleFn = ()=>{};
+    document.addEventListener("keydown", e=>{
+        if (!e.altKey) return;
+        switch(e.key.toLowerCase()) {
+            case "a": e.preventDefault(); analyze(); break;
+            case "m": e.preventDefault(); _miniToggleFn(); break;
+            case "h": e.preventDefault(); Visuals.clearAll(); PV.clear(); break;
+            case "e": e.preventDefault(); EvalBar.toggle(); if(state.ui.chkEvalBar)state.ui.chkEvalBar.checked=settings.showEvalBar; break;
+            case "s": e.preventDefault(); saveSetting("enableSound",!settings.enableSound); if(settings.enableSound)Sound.play("found"); if(state.ui.chkSound)state.ui.chkSound.checked=settings.enableSound; break;
+            case "p": e.preventDefault(); saveSetting("showPVArrows",!settings.showPVArrows); if(!settings.showPVArrows)PV.clear();else PV.update(state.currentPV); if(state.ui.chkPV)state.ui.chkPV.checked=settings.showPVArrows; break;
+            case "f": e.preventDefault(); copyFEN(); break;
+            case "x": e.preventDefault(); Visuals.clearAll();PV.clear();state.evalHistory=[];updateUI();break;
+        }
+    });
+
+    function copyFEN() {
+        const fen=sanitizeFEN(BoardAPI.getFEN?.());
+        if (!fen) return;
+        navigator.clipboard.writeText(fen).then(()=>{
+            if (state.ui.copyFenBtn){state.ui.copyFenBtn.textContent="✅ Copied!";setTimeout(()=>{if(state.ui.copyFenBtn)state.ui.copyFenBtn.textContent="📋 FEN";},1500);}
+        });
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  §18  ENGINE HEALTH UI
+    // ═══════════════════════════════════════════════════════════════════
+
+    function healthDot(status) {
+        const col = status==="ok"?"#00e676":status==="warn"?"#ffb300":status==="down"?"#ff5252":"#444";
+        return `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${col};margin-right:3px;"></span>`;
+    }
+
+    function updateEngineHealthUI() {
+        if (!state.ui.healthRow) return;
+        const wsStatus = (SITE === "lichess")
+            ? (_lichessWS && _lichessWS.readyState === 1
+                ? `${healthDot("ok")}WS:${_wsMyColor||"?"} `
+                : `${healthDot("down")}WS:off `)
+            : "";
+        state.ui.healthRow.innerHTML =
+            wsStatus +
+            `${healthDot(engineHealth.sf18)}SF18 &nbsp;`+
+            `${healthDot(engineHealth.sf17)}SF17 &nbsp;`+
+            `${healthDot(engineHealth.lichess)}DB &nbsp;`+
+            `${healthDot(engineHealth.local)}Local`;
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  §19  THEME & POSITION
+    // ═══════════════════════════════════════════════════════════════════
+
+    function applyTheme() {
+        const panel=state.ui.panel; if(!panel)return;
+        panel.style.setProperty("--ap-bg",   settings.themeBg);
+        panel.style.setProperty("--ap-t",    settings.themeText);
+        panel.style.setProperty("--ap-b",    settings.themeBorder);
+        panel.style.setProperty("--ap",      settings.themePrimary);
+        panel.style.setProperty("--ap-s",    settings.themeSecondary||"#40c4ff");
+        panel.style.color   = settings.themeText;
+        panel.style.opacity = settings.menuOpacity;
+        // Modals
+        [state.ui.custModal,state.ui.histModal].forEach(m=>{
+            if(!m)return;
+            m.style.setProperty("--ap-bg",settings.themeBg);
+            m.style.setProperty("--ap-t", settings.themeText);
+            m.style.setProperty("--ap-b", settings.themeBorder);
+            m.style.setProperty("--ap",   settings.themePrimary);
+            m.style.opacity=settings.menuOpacity;
+        });
+    }
+
+    function applyMenuPosition() {
+        const p=state.ui.panel; if(!p)return;
+        p.style.top=p.style.bottom=p.style.left=p.style.right="";p.style.transform="none";
+        if (settings.menuPosition==="custom") {
+            const sx=GM_getValue("apex_pX","auto"),sy=GM_getValue("apex_pY","10");
+            if(sx==="auto"){p.style.right="0px";p.style.left="auto";}else p.style.left=sx+"px";
+            p.style.top=sy+"px";
+        } else {
+            const mg="10px";
+            switch(settings.menuPosition){
+                case "top-left":    p.style.top=mg;p.style.left=mg;break;
+                case "top-right":   p.style.top=mg;p.style.right=mg;break;
+                case "bottom-left": p.style.bottom=mg;p.style.left=mg;break;
+                case "bottom-right":p.style.bottom=mg;p.style.right=mg;break;
+            }
+        }
+    }
+
+    function syncColor() {
+        const rgb=hslToRgb(state.h,state.s,state.l), hex=rgbToHex(rgb.r,rgb.g,rgb.b);
+        settings.highlightColor=hex; saveSetting("highlightColor",hex);
+        if (state.ui.inpR){
+            state.ui.inpR.value=rgb.r;state.ui.inpG.value=rgb.g;state.ui.inpB.value=rgb.b;
+            state.ui.inpHex.value=hex;state.ui.colorPreview.style.background=hex;
+            state.ui.sliderH.value=state.h;state.ui.sliderS.value=state.s;state.ui.sliderL.value=state.l;
+            if(state.ui.sliderHNum)state.ui.sliderHNum.value=Math.round(state.h);
+            if(state.ui.sliderSNum)state.ui.sliderSNum.value=Math.round(state.s);
+            if(state.ui.sliderLNum)state.ui.sliderLNum.value=Math.round(state.l);
+        }
+        Visuals.removeByType("history");
+        if(state.currentBestMove)Visuals.add(state.currentBestMove,"history");
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  §20  UI CREATION (v13 — complete redesign)
+    // ═══════════════════════════════════════════════════════════════════
+
+    function createUI() {
+        ["apex-panel","apex-cust-ov","apex-hist-ov","apex-fen-tooltip"].forEach(id=>{
+            const el=document.getElementById(id);if(el)el.remove();
+        });
+        loadSettings();
+        const initHsl=rgbToHsl(...Object.values(hexToRgb(settings.highlightColor)));
+        state.h=initHsl.h;state.s=initHsl.s;state.l=initHsl.l;
+        const savedW=GM_getValue("apex_panelW","280px");
+        const savedH=GM_getValue("apex_panelH","620px");
+        const isMini=GM_getValue("apex_isMini",false);
+
+        // ── Engine options HTML ──
+        const engineOpts=Object.entries(ENGINES).map(([k,v])=>`<option value="${k}">${v.label}</option>`).join("");
+        // ── Move Quality Legend ──
+        const mqLegend=Object.values(MOVE_CLASSES).map(q=>
+            `<div class="mq-item"><span class="mq-badge" style="color:${q.color}">${q.badge}</span><span>${q.emoji} ${q.name}</span></div>`
+        ).join("");
+        // ── Site badge ──
+        const siteBadge=SITE==="lichess"
+            ?`<span class="site-tag lc">Lichess</span>`
+            :`<span class="site-tag cc">Chess.com</span>`;
+
+        const CSS = `
+        /* ── APEX CSS v13 ──────────────────────────────────────────── */
+        :root{
+            --ap-bg:#0d0d1a;--ap-t:#e4e4f0;--ap-b:#2a2a45;
+            --ap:#00e676;--ap-s:#40c4ff;--ap-warn:#ffb300;--ap-danger:#ff5252;
+            --ap-surface:#16162a;--ap-surface2:#1e1e38;
+            --ap-r:8px;--ap-r-sm:4px;
+        }
+        #apex-panel{
+            position:fixed;width:${savedW};height:${savedH};min-width:268px;min-height:300px;
+            background:var(--ap-bg);border:1px solid var(--ap-b);color:var(--ap-t);
+            z-index:9999;font-family:'Segoe UI',system-ui,sans-serif;font-size:13px;
+            box-shadow:0 12px 40px rgba(0,0,0,.75),0 0 1px rgba(0,230,118,.15);
+            display:flex;flex-direction:column;resize:both;overflow:hidden;
+            opacity:${settings.menuOpacity};border-radius:var(--ap-r);
+            transition:box-shadow .2s;
+        }
+        #apex-panel:hover{box-shadow:0 12px 40px rgba(0,0,0,.85),0 0 12px rgba(0,230,118,.1);}
+        #apex-panel *{box-sizing:border-box;}
+        /* Header */
+        #apex-header{
+            background:linear-gradient(135deg,#0f1a14 0%,#0a1520 100%);
+            border-bottom:1px solid var(--ap-b);
+            padding:0 12px;height:38px;display:flex;align-items:center;
+            justify-content:space-between;cursor:move;flex:none;
+            user-select:none;border-radius:var(--ap-r) var(--ap-r) 0 0;
+        }
+        #apex-header-left{display:flex;align-items:center;gap:7px;}
+        .apex-logo{width:18px;height:18px;flex:none;}
+        .apex-title{font-weight:700;font-size:0.9em;color:var(--ap);letter-spacing:.5px;}
+        .site-tag{font-size:0.62em;padding:2px 6px;border-radius:3px;font-weight:600;vertical-align:middle;}
+        .site-tag.lc{background:#b58900;color:#000;}
+        .site-tag.cc{background:#81b64c;color:#000;}
+        #apex-header-right{display:flex;align-items:center;gap:5px;}
+        .apex-hbtn{background:none;border:none;color:#666;cursor:pointer;font-size:1em;padding:3px 5px;border-radius:3px;transition:color .15s,background .15s;}
+        .apex-hbtn:hover{color:var(--ap-t);background:rgba(255,255,255,.06);}
+        /* Panel content */
+        #apex-body{flex:1;overflow-y:auto;overflow-x:hidden;min-height:0;scroll-behavior:smooth;}
+        #apex-body::-webkit-scrollbar{width:4px;}
+        #apex-body::-webkit-scrollbar-track{background:transparent;}
+        #apex-body::-webkit-scrollbar-thumb{background:#2a2a45;border-radius:2px;}
+        /* Analysis card */
+        #apex-analysis{padding:10px 12px;border-bottom:1px solid var(--ap-b);}
+        #apex-live{min-height:52px;}
+        #apex-bestmove{
+            margin-top:7px;padding:6px 10px;background:var(--ap-surface);
+            border:1px solid var(--ap-b);border-radius:var(--ap-r-sm);
+            font-size:0.88em;text-align:center;letter-spacing:.3px;
+        }
+        /* Quick actions */
+        #apex-actions{display:flex;gap:6px;padding:8px 12px;border-bottom:1px solid var(--ap-b);}
+        #apex-actions button{flex:1;padding:6px 4px;font-size:0.8em;border-radius:var(--ap-r-sm);}
+        /* Collapsible sections */
+        .apex-sect{border-bottom:1px solid var(--ap-b);}
+        .apex-sect-head{
+            display:flex;justify-content:space-between;align-items:center;
+            padding:8px 12px;cursor:pointer;user-select:none;
+            font-size:0.78em;font-weight:600;text-transform:uppercase;letter-spacing:.6px;
+            color:#666;transition:color .15s,background .15s;
+        }
+        .apex-sect-head:hover{color:var(--ap-t);background:rgba(255,255,255,.025);}
+        .apex-sect-head.open{color:var(--ap);}
+        .apex-sect-arrow{font-size:0.8em;transition:transform .2s;}
+        .apex-sect-head.open .apex-sect-arrow{transform:rotate(180deg);}
+        .apex-sect-body{padding:8px 12px 10px;display:none;}
+        .apex-sect-body.open{display:block;}
+        /* Rows */
+        .row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;}
+        .row label{font-size:0.84em;color:#aaa;flex:1;}
+        .row-chk{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px;}
+        .row-chk label{font-size:0.84em;color:#aaa;display:flex;align-items:center;gap:5px;}
+        /* Inputs */
+        input[type="number"],input[type="text"]{
+            background:var(--ap-surface2);color:var(--ap-t);
+            border:1px solid var(--ap-b);padding:4px 6px;
+            border-radius:var(--ap-r-sm);font-size:0.84em;
+            transition:border-color .15s;
+        }
+        input[type="number"]:focus,input[type="text"]:focus{border-color:var(--ap);outline:none;}
+        input[type="number"]{width:58px;text-align:center;}
+        input[type="text"]{width:100%;}
+        select{
+            background:var(--ap-surface2);color:var(--ap-t);
+            border:1px solid var(--ap-b);padding:4px 7px;
+            border-radius:var(--ap-r-sm);font-size:0.84em;
+            cursor:pointer;transition:border-color .15s;
+        }
+        select:focus{border-color:var(--ap);outline:none;}
+        input[type="checkbox"]{
+            width:14px;height:14px;cursor:pointer;accent-color:var(--ap);flex:none;
+        }
+        input[type="range"]{
+            -webkit-appearance:none;width:100%;background:transparent;
+            border:none;padding:0;margin:0;
+        }
+        input[type="range"]::-webkit-slider-runnable-track{
+            height:4px;cursor:pointer;background:var(--ap-b);border-radius:2px;
+        }
+        input[type="range"]::-webkit-slider-thumb{
+            height:13px;width:13px;border-radius:50%;background:var(--ap-t);
+            cursor:pointer;-webkit-appearance:none;margin-top:-4.5px;
+            border:1px solid rgba(0,0,0,.3);
+        }
+        #sliderH{background:linear-gradient(to right,#f00,#ff0,#0f0,#0ff,#00f,#f0f,#f00)!important;}
+        #sliderH::-webkit-slider-thumb{background:#fff!important;}
+        /* Buttons */
+        button{
+            background:var(--ap);border:none;padding:7px 10px;
+            color:#000;font-weight:700;cursor:pointer;border-radius:var(--ap-r-sm);
+            font-size:0.84em;transition:filter .12s,transform .08s;
+        }
+        button:hover{filter:brightness(1.15);}
+        button:active{transform:scale(.97);}
+        button:disabled{opacity:.4;cursor:not-allowed;filter:none;transform:none;}
+        .btn-secondary{background:var(--ap-surface2);color:var(--ap-t);border:1px solid var(--ap-b);}
+        .btn-secondary:hover{border-color:var(--ap);color:var(--ap);}
+        .btn-danger{background:#ff525222;color:#ff5252;border:1px solid #ff525244;}
+        .btn-danger:hover{background:#ff5252;color:#000;}
+        .btn-icon{background:none;border:1px solid var(--ap-b);color:#888;padding:6px 8px;font-size:0.82em;}
+        .btn-icon:hover{border-color:var(--ap);color:var(--ap);}
+        /* Log box */
+        .log-box{
+            background:#0a0a14;padding:5px;font-family:'Courier New',monospace;
+            font-size:0.7em;border-radius:var(--ap-r-sm);overflow-y:auto;
+            word-break:break-all;white-space:pre-wrap;border:1px solid var(--ap-b);
+            height:80px;resize:vertical;user-select:text;cursor:text;color:#555;
+        }
+        /* Health row */
+        #apex-health{
+            font-size:0.73em;color:#555;padding:5px 0;
+            display:flex;align-items:center;gap:4px;flex-wrap:wrap;
+        }
+        /* Slider group */
+        .sl-grp{display:flex;align-items:center;gap:5px;flex:1;justify-content:flex-end;}
+        .sl-grp input[type=range]{flex:1;min-width:60px;}
+        .sl-grp input[type=number]{width:44px;}
+        /* Modals */
+        .apex-modal-ov{
+            position:fixed;top:0;left:0;width:100%;height:100%;
+            background:rgba(0,0,0,.8);z-index:10000;
+            display:none;justify-content:center;align-items:center;
+        }
+        .apex-modal{
+            background:var(--ap-bg);border:1px solid var(--ap-b);
+            border-radius:var(--ap-r);display:flex;flex-direction:column;
+            max-height:90vh;box-shadow:0 20px 60px rgba(0,0,0,.8);
+            opacity:${settings.menuOpacity};
+        }
+        .apex-modal *{color:var(--ap-t);}
+        .modal-hdr{
+            display:flex;justify-content:space-between;align-items:center;
+            padding:12px 16px;border-bottom:1px solid var(--ap-b);flex:none;
+        }
+        .modal-hdr h3{margin:0;font-size:0.95em;color:var(--ap);}
+        .modal-tabs{display:flex;border-bottom:1px solid var(--ap-b);flex:none;}
+        .mtab{
+            flex:1;background:none;border:none;padding:9px;color:#666;
+            cursor:pointer;font-size:0.84em;border-bottom:2px solid transparent;
+            transition:color .15s;
+        }
+        .mtab:hover{color:var(--ap-t);}
+        .mtab.active{color:var(--ap);border-bottom-color:var(--ap);font-weight:600;}
+        .modal-body{padding:14px 16px;overflow-y:auto;flex:1;}
+        .modal-row{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;}
+        .modal-row label{font-size:0.84em;color:#aaa;min-width:110px;}
+        /* History */
+        #apex-hist-modal{width:660px;height:580px;}
+        #hist-table-wrap{flex:1;overflow-y:auto;margin:0 14px 0;border:1px solid var(--ap-b);border-radius:4px;}
+        #hist-table{width:100%;border-collapse:collapse;font-size:0.8em;}
+        #hist-table th{background:var(--ap-surface2);color:var(--ap);position:sticky;top:0;z-index:1;padding:6px 7px;font-size:0.78em;text-align:left;}
+        #hist-table td{border-bottom:1px solid var(--ap-b);padding:5px 7px;}
+        #hist-table tr:hover td{background:rgba(255,255,255,.025);}
+        .hist-win{color:#a6e3a1;font-weight:700;}
+        .hist-loss{color:#f38ba8;font-weight:700;}
+        .hist-draw{color:#888;}
+        .hist-fen{max-width:100px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;color:#444;text-decoration:underline dotted;}
+        .btn-del{background:#f38ba822;color:#f38ba8;border:1px solid #f38ba844;padding:2px 6px;border-radius:3px;font-size:0.7em;cursor:pointer;}
+        .btn-del:hover{background:#f38ba8;color:#000;}
+        .hist-controls{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;gap:6px;flex-wrap:wrap;border-top:1px solid var(--ap-b);}
+        /* FEN tooltip board */
+        #apex-fen-tooltip{position:fixed;border:2px solid var(--ap-b);background:#0d0d1a;z-index:10001;display:none;pointer-events:none;box-shadow:0 8px 28px rgba(0,0,0,.8);border-radius:6px;}
+        .apex-fenboard{display:grid;grid-template-columns:repeat(8,1fr);width:240px;height:240px;border:2px solid #333;}
+        .apex-fensq{background-size:90%;background-repeat:no-repeat;background-position:center;}
+        .apex-fensq.lt{background-color:#eeeed2;}
+        .apex-fensq.dk{background-color:#769656;}
+        /* Move quality legend */
+        .mq-grid{display:grid;grid-template-columns:1fr 1fr;gap:3px 10px;font-size:0.75em;margin-top:4px;}
+        .mq-item{display:flex;align-items:center;gap:5px;padding:2px 3px;}
+        .mq-badge{font-family:monospace;font-weight:900;min-width:20px;text-align:center;}
+        /* Shortcut grid */
+        .sk-grid{display:grid;grid-template-columns:auto 1fr;gap:3px 10px;font-size:0.77em;}
+        .sk{background:var(--ap-surface2);color:var(--ap);padding:1px 6px;border-radius:3px;font-family:monospace;font-weight:700;text-align:center;}
+        /* Minified state */
+        #apex-panel.mini{
+            width:36px!important;height:36px!important;resize:none;
+            min-height:0!important;min-width:0!important;overflow:hidden!important;
+            background:var(--ap)!important;border-radius:6px!important;
+            cursor:pointer;display:flex!important;align-items:center!important;justify-content:center!important;
+        }
+        #apex-panel.mini #apex-body,#apex-panel.mini #apex-actions,
+        #apex-panel.mini #apex-header>*:not(#apex-mini-icon){display:none!important;}
+        #apex-panel.mini #apex-header{
+            background:transparent!important;border:none!important;padding:0!important;
+            width:100%!important;height:100%!important;justify-content:center!important;
+        }
+        #apex-mini-icon{display:none;font-size:1.3em;}
+        #apex-panel.mini #apex-mini-icon{display:block!important;}
+        /* Theme presets */
+        .theme-presets{display:flex;gap:6px;margin-bottom:10px;}
+        .theme-preset{flex:1;padding:5px 4px;border:1px solid var(--ap-b);cursor:pointer;background:var(--ap-surface);color:var(--ap-t);border-radius:var(--ap-r-sm);font-size:0.8em;text-align:center;}
+        .theme-preset:hover{border-color:var(--ap);}
+        .show-cloud{display:none!important}
+        .show-local{display:none!important}
+        body.mode-sf18 .show-cloud,.show-sf18{display:flex!important}
+        body.mode-sf17 .show-cloud,.show-sf17{display:flex!important}
+        body.mode-auto .show-cloud,.show-auto{display:flex!important}
+        body.mode-local .show-local{display:flex!important}
+        /* Site badge in history */
+        .site-badge{font-size:0.72em;background:var(--ap-surface2);padding:1px 5px;border-radius:3px;}
+        /* Color preview swatch */
+        #colorPreview{width:26px;height:26px;border-radius:50%;border:2px solid var(--ap-b);flex:none;}
+        .rgb-row{display:flex;gap:5px;flex:1;justify-content:flex-end;}
+        .rgb-row input{width:46px;text-align:center;}
+        `;
+
+        const HTML = `
+        <style>${CSS}</style>
+
+        <!-- ██████ MAIN PANEL ██████ -->
+        <div id="apex-panel" class="${isMini?"mini":""}">
+            <div id="apex-header">
+                <div id="apex-header-left">
+                    <svg class="apex-logo" viewBox="0 0 24 24" fill="none">
+                        <path d="M12 2L3 7v10l9 5 9-5V7L12 2z" fill="none" stroke="#00e676" stroke-width="1.5" stroke-linejoin="round"/>
+                        <path d="M12 2v20M3 7l9 5 9-5" stroke="#00e676" stroke-width="1" opacity=".5"/>
+                    </svg>
+                    <span class="apex-title">APEX v${VERSION}</span>
+                    ${siteBadge}
+                    <span id="apex-mini-icon">♟</span>
+                </div>
+                <div id="apex-header-right">
+                    <button class="apex-hbtn" id="apex-reset-btn" title="Reset Settings" style="font-size:.75em;padding:2px 6px;">↺</button>
+                    <button class="apex-hbtn" id="apex-min-btn" title="Minimize (Alt+M)">─</button>
+                </div>
+            </div>
+
+            <div id="apex-body">
+
+                <!-- ── Analysis Card ── -->
+                <div id="apex-analysis">
+                    <div id="apex-live">${state.lastLiveResult}</div>
+                    <div id="apex-bestmove">${state.lastMoveResult}</div>
+                </div>
+
+                <!-- ── Quick Actions ── -->
+                <div id="apex-actions">
+                    <button id="apex-btn-analyze">⚡ Analyze</button>
+                    <button class="btn-secondary btn-icon" id="apex-btn-stop" title="Stop analysis" style="flex:none;">⏹</button>
+                    <button class="btn-secondary btn-icon" id="apex-copyfen-btn" title="Copy FEN (Alt+F)" style="flex:none;">📋 FEN</button>
+                    <button class="btn-secondary btn-icon" id="apex-btn-clear" title="Clear visuals (Alt+H)" style="flex:none;">🗑</button>
+                </div>
+
+                <!-- ── Engine ── -->
+                <div class="apex-sect">
+                    <div class="apex-sect-head open" data-sect="engine">
+                        Engine Settings <span class="apex-sect-arrow">▾</span>
+                    </div>
+                    <div class="apex-sect-body open" id="sect-engine">
+                        <div class="row"><label>Mode</label>
+                            <select id="selMode" style="width:100%;max-width:190px;">${engineOpts}</select>
+                        </div>
+                        <div class="row"><label>Depth <span style="color:#444;">(max <span id="lblMaxDepth">18</span>)</span></label>
+                            <input type="number" id="inpDepth" min="1" max="25" value="${settings.depth}">
+                        </div>
+                        <div class="row show-cloud" id="rowMaxTime"><label>Max Time (ms)</label>
+                            <input type="number" id="inpTime" value="${settings.maxThinkingTime}" style="width:70px;">
+                        </div>
+                        <div class="row show-local"><label>Contempt</label>
+                            <input type="number" id="inpContempt" min="-100" max="100" value="${settings.contempt}" style="width:70px;">
+                        </div>
+                        <div class="row"><label>MultiPV</label>
+                            <select id="selMultiPV" style="width:70px;">
+                                <option value="1">1</option><option value="2">2</option><option value="3">3</option>
+                            </select>
+                        </div>
+                        <div class="row show-cloud"><label>Search Moves</label>
+                            <input type="text" id="inpSearch" value="${settings.searchMoves}" placeholder="e.g. e2e4 d2d4" style="width:130px;">
+                        </div>
+                        <div class="row-chk">
+                            <label><input type="checkbox" id="chkAdaptive" ${settings.adaptiveDepth?"checked":""}> Adaptive Depth</label>
+                        </div>
+                        <div id="apex-health"></div>
+                    </div>
+                </div>
+
+                <!-- ── Automation ── -->
+                <div class="apex-sect">
+                    <div class="apex-sect-head open" data-sect="automation">
+                        Automation <span class="apex-sect-arrow">▾</span>
+                    </div>
+                    <div class="apex-sect-body open" id="sect-automation">
+                        <div class="row-chk">
+                            <label><input type="checkbox" id="chkRun" ${settings.autoRun?"checked":""}> Auto-Analyze</label>
+                            <label><input type="checkbox" id="chkMove" ${settings.autoMove?"checked":""}> Auto-Move</label>
+                        </div>
+                        <div class="row-chk">
+                            <label><input type="checkbox" id="chkPreAnalyze" ${settings.preAnalyze?"checked":""}> Pre-Analyze</label>
+                            <label><input type="checkbox" id="chkQueue" ${settings.autoQueue?"checked":""}> Auto-Queue</label>
+                        </div>
+                        <div class="row-chk">
+                            <label><input type="checkbox" id="chkHideAfterMove" ${settings.hideAfterMove?"checked":""}> Hide After Move</label>
+                        </div>
+                        <div class="row"><label>Delay range (s)</label>
+                            <div style="display:flex;gap:5px;align-items:center;">
+                                <input type="number" id="inpMin" style="width:50px;" value="${settings.minDelay}" step="0.1">
+                                <span style="color:#444;">–</span>
+                                <input type="number" id="inpMax" style="width:50px;" value="${settings.maxDelay}" step="0.1">
+                            </div>
+                        </div>
+                        <div id="delayDisplay" style="text-align:right;font-size:0.7em;color:#444;"></div>
+                    </div>
+                </div>
+
+                <!-- ── Display ── -->
+                <div class="apex-sect">
+                    <div class="apex-sect-head" data-sect="display">
+                        Display <span class="apex-sect-arrow">▾</span>
+                    </div>
+                    <div class="apex-sect-body" id="sect-display">
+                        <div class="row-chk">
+                            <label><input type="checkbox" id="chkEvalBar" ${settings.showEvalBar?"checked":""}> Eval Bar</label>
+                            <label><input type="checkbox" id="chkWinProb" ${settings.showWinProb?"checked":""}> Win %</label>
+                            <label><input type="checkbox" id="chkSound" ${settings.enableSound?"checked":""}> 🔊</label>
+                        </div>
+                        <div class="row-chk">
+                            <label><input type="checkbox" id="chkOpening" ${settings.showOpeningName?"checked":""}> Opening</label>
+                            <label><input type="checkbox" id="chkMoveQuality" ${settings.showMoveQuality?"checked":""}> Quality</label>
+                        </div>
+                        <div class="row"><label>Eval Bar Side</label>
+                            <select id="selEvalSide" style="width:80px;">
+                                <option value="left">Left</option><option value="right">Right</option>
+                            </select>
+                        </div>
+                        <hr class="sep">
+                        <div class="row"><label><input type="checkbox" id="chkPV" ${settings.showPVArrows?"checked":""}> PV Arrows</label></div>
+                        <div id="pvSettings" style="display:${settings.showPVArrows?"block":"none"};padding-left:10px;border-left:2px solid var(--ap-b);">
+                            <div class="row"><label>Depth</label>
+                                <div class="sl-grp"><input type="range" id="inpPVDepth" min="1" max="10" value="${settings.pvDepth}">
+                                <input type="number" id="inpPVDepthNum" min="1" max="10" value="${settings.pvDepth}"></div>
+                            </div>
+                            <div class="row-chk">
+                                <label><input type="checkbox" id="chkPVNums" ${settings.pvShowNumbers?"checked":""}> Numbers</label>
+                                <label><input type="checkbox" id="chkPVGrad" ${settings.pvCustomGradient?"checked":""}> Gradient</label>
+                            </div>
+                            <div id="pvGradRow" style="display:${settings.pvCustomGradient?"flex":"none"};gap:10px;align-items:center;margin-bottom:6px;">
+                                <label style="font-size:.8em;color:#666;">Start</label><input type="color" id="inpPVStart" value="${settings.pvStartColor}">
+                                <label style="font-size:.8em;color:#666;">End</label><input type="color" id="inpPVEnd" value="${settings.pvEndColor}">
+                            </div>
+                        </div>
+                        <hr class="sep">
+                        <div class="sect-lbl" style="font-size:.78em;color:#666;margin-bottom:5px;">MOVE QUALITY LEGEND</div>
+                        <div class="mq-grid">${mqLegend}</div>
+                    </div>
+                </div>
+
+                <!-- ── Tools ── -->
+                <div class="apex-sect">
+                    <div class="apex-sect-head" data-sect="tools">
+                        Tools <span class="apex-sect-arrow">▾</span>
+                    </div>
+                    <div class="apex-sect-body" id="sect-tools">
+                        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                            <button id="custBtn" style="flex:1;background:#1a3a4a;color:#40c4ff;border:1px solid #2a4a5a;">🎨 Visuals</button>
+                            <button id="histBtn" style="flex:1;background:#2a1a3a;color:#cba6f7;border:1px solid #3a2a4a;">📜 History</button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- ── Keyboard Shortcuts ── -->
+                <div class="apex-sect">
+                    <div class="apex-sect-head" data-sect="shortcuts">
+                        ⌨ Shortcuts <span class="apex-sect-arrow">▾</span>
+                    </div>
+                    <div class="apex-sect-body" id="sect-shortcuts">
+                        <div class="sk-grid">
+                            <span class="sk">Alt+A</span><span>Analyze</span>
+                            <span class="sk">Alt+M</span><span>Minimize</span>
+                            <span class="sk">Alt+H</span><span>Hide visuals</span>
+                            <span class="sk">Alt+E</span><span>Eval bar</span>
+                            <span class="sk">Alt+S</span><span>Sound toggle</span>
+                            <span class="sk">Alt+P</span><span>PV arrows</span>
+                            <span class="sk">Alt+F</span><span>Copy FEN</span>
+                            <span class="sk">Alt+X</span><span>Clear all + graph</span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- ── Debug ── -->
+                <div class="apex-sect">
+                    <div class="apex-sect-head" data-sect="debug">
+                        Debug <span class="apex-sect-arrow">▾</span>
+                    </div>
+                    <div class="apex-sect-body" id="sect-debug">
+                        <div class="row-chk"><label><input type="checkbox" id="chkDebug" ${settings.debugLogs?"checked":""}> Debug Logs</label></div>
+                        <div id="debugArea" style="display:${settings.debugLogs?"block":"none"};">
+                            <div class="log-box" id="sentCommandOutput"></div>
+                            <div class="log-box" id="receivedMessageOutput" style="margin-top:4px;"></div>
+                        </div>
+                    </div>
+                </div>
+
+            </div>
+        </div>
+
+        <!-- ██████ VISUALS MODAL ██████ -->
+        <div class="apex-modal-ov" id="apex-cust-ov">
+          <div class="apex-modal" style="width:420px;">
+            <div class="modal-hdr">
+                <h3>🎨 Visuals &amp; Theme</h3>
+                <button id="custModalClose" class="btn-secondary" style="padding:2px 8px;">×</button>
+            </div>
+            <div class="modal-tabs">
+                <button class="mtab active" id="vtab-move">Move Display</button>
+                <button class="mtab" id="vtab-theme">Theme</button>
+            </div>
+            <div class="modal-body" id="vtab-content-move">
+                <!-- Type & Duration -->
+                <div class="modal-row"><label>Type</label>
+                    <select id="visType" style="width:110px;">
+                        <option value="boxes">Boxes</option>
+                        <option value="arrow">Arrow</option>
+                        <option value="outline">Outline</option>
+                    </select>
+                </div>
+                <div class="modal-row"><label>Duration</label>
+                    <div class="sl-grp"><input type="range" id="visDuration" min="0" max="100" step="1">
+                    <span id="visDurationText" style="width:55px;text-align:right;font-size:.85em;font-family:monospace;">Forever</span></div>
+                </div>
+                <div class="modal-row" id="rowFadeOut" style="display:none;"><label>Fade Out</label>
+                    <input type="checkbox" id="chkFadeOut" ${settings.visualFadeOut?"checked":""}>
+                </div>
+                <!-- Color -->
+                <hr class="sep">
+                <div style="font-size:.78em;color:#666;margin-bottom:8px;text-transform:uppercase;letter-spacing:.5px;">Color</div>
+                <div class="modal-row">
+                    <div id="colorPreview" style="background:${settings.highlightColor};"></div>
+                    <div class="rgb-row">
+                        <input type="number" id="inpR" min="0" max="255" placeholder="R">
+                        <input type="number" id="inpG" min="0" max="255" placeholder="G">
+                        <input type="number" id="inpB" min="0" max="255" placeholder="B">
+                    </div>
+                </div>
+                <div class="modal-row"><label>Hue</label>
+                    <div class="sl-grp"><input type="range" id="sliderH" min="0" max="360" value="${state.h}"><input type="number" id="sliderHNum" min="0" max="360" value="${Math.round(state.h)}"></div>
+                </div>
+                <div class="modal-row"><label>Saturation</label>
+                    <div class="sl-grp"><input type="range" id="sliderS" min="0" max="100" value="${state.s}"><input type="number" id="sliderSNum" min="0" max="100" value="${Math.round(state.s)}"><span>%</span></div>
+                </div>
+                <div class="modal-row"><label>Brightness</label>
+                    <div class="sl-grp"><input type="range" id="sliderL" min="0" max="100" value="${state.l}"><input type="number" id="sliderLNum" min="0" max="100" value="${Math.round(state.l)}"><span>%</span></div>
+                </div>
+                <div class="modal-row"><label>Hex</label>
+                    <input type="text" id="inpHex" style="text-transform:uppercase;text-align:center;width:90px;">
+                </div>
+                <!-- Advanced -->
+                <hr class="sep">
+                <div id="advToggle" style="cursor:pointer;font-size:.8em;color:var(--ap-s);text-decoration:underline;margin-bottom:6px;">▼ Advanced Options</div>
+                <div id="advSect" style="display:none;padding-left:10px;border-left:2px solid var(--ap-b);">
+                    <div id="visBoxOpts">
+                        <div class="modal-row"><label>Inner Opacity</label><div class="sl-grp"><input type="range" id="visInnerOp" min="0" max="1" step=".01" value="${settings.innerOpacity}"><input type="number" id="visInnerOpN" min="0" max="100" value="${Math.round(settings.innerOpacity*100)}"><span>%</span></div></div>
+                        <div class="modal-row"><label>Outer Opacity</label><div class="sl-grp"><input type="range" id="visOuterOp" min="0" max="1" step=".01" value="${settings.outerOpacity}"><input type="number" id="visOuterOpN" min="0" max="100" value="${Math.round(settings.outerOpacity*100)}"><span>%</span></div></div>
+                        <div class="modal-row"><label>Gradient Bias</label><div class="sl-grp"><input type="range" id="visBias" min="0" max="100" step="1" value="${settings.gradientBias}"><input type="number" id="visBiasN" min="0" max="100" value="${settings.gradientBias}"><span>%</span></div></div>
+                    </div>
+                    <div id="visArrowOpts" style="display:none;">
+                        <div class="modal-row"><label>Opacity</label><div class="sl-grp"><input type="range" id="visArOp" min="0" max="1" step=".01" value="${settings.arrowOpacity}"><input type="number" id="visArOpN" min="0" max="100" value="${Math.round(settings.arrowOpacity*100)}"><span>%</span></div></div>
+                        <div class="modal-row"><label>Width</label><div class="sl-grp"><input type="range" id="visArW" min="5" max="50" step="1" value="${settings.arrowWidth}"><input type="number" id="visArWN" min="5" max="50" value="${settings.arrowWidth}"><span>px</span></div></div>
+                    </div>
+                    <div id="visOutlineOpts" style="display:none;">
+                        <div class="modal-row"><label>Opacity</label><div class="sl-grp"><input type="range" id="visOOp" min="0" max="1" step=".01" value="${settings.visualOutlineOpacity}"><input type="number" id="visOOpN" min="0" max="100" value="${Math.round(settings.visualOutlineOpacity*100)}"><span>%</span></div></div>
+                        <div class="modal-row"><label>Width</label><div class="sl-grp"><input type="range" id="visOW" min="1" max="10" step="1" value="${settings.visualOutlineWidth}"><input type="number" id="visOWN" min="1" max="10" value="${settings.visualOutlineWidth}"><span>px</span></div></div>
+                        <div class="modal-row"><label>Glow</label><input type="checkbox" id="visOGlow" ${settings.visualOutlineGlow?"checked":""}></div>
+                        <div class="modal-row"><label>Glow Radius</label><div class="sl-grp"><input type="range" id="visOGRad" min="1" max="60" step="1" value="${settings.visualOutlineGlowRadius}"><input type="number" id="visOGRadN" min="1" max="60" value="${settings.visualOutlineGlowRadius}"><span>px</span></div></div>
+                    </div>
+                </div>
+            </div>
+            <div class="modal-body" id="vtab-content-theme" style="display:none;">
+                <div class="theme-presets">
+                    <button class="theme-preset" id="tp-catppuccin">🐱 Catppuccin</button>
+                    <button class="theme-preset" id="tp-dark">🌙 Dark</button>
+                    <button class="theme-preset" id="tp-light">☀️ Light</button>
+                    <button class="theme-preset" id="tp-ocean">🌊 Ocean</button>
+                </div>
+                <hr class="sep">
+                <div class="modal-row"><label>Panel Position</label>
+                    <select id="selMenuPos" style="width:140px;">
+                        <option value="custom">Custom (Drag)</option>
+                        <option value="top-left">Top Left</option>
+                        <option value="top-right">Top Right</option>
+                        <option value="bottom-left">Bottom Left</option>
+                        <option value="bottom-right">Bottom Right</option>
+                    </select>
+                </div>
+                <div class="modal-row"><label>Opacity</label>
+                    <div class="sl-grp"><input type="range" id="inpMenuOp" min=".1" max="1" step=".01" value="${settings.menuOpacity}"><input type="number" id="inpMenuOpN" min="10" max="100" value="${Math.round(settings.menuOpacity*100)}"><span>%</span></div>
+                </div>
+                <hr class="sep">
+                <div class="modal-row"><label>Background</label><input type="color" id="colBg" value="${settings.themeBg}"></div>
+                <div class="modal-row"><label>Text</label><input type="color" id="colTxt" value="${settings.themeText}"></div>
+                <div class="modal-row"><label>Border</label><input type="color" id="colBorder" value="${settings.themeBorder}"></div>
+                <div class="modal-row"><label>Primary Accent</label><input type="color" id="colPrim" value="${settings.themePrimary}"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- ██████ HISTORY MODAL ██████ -->
+        <div class="apex-modal-ov" id="apex-hist-ov">
+          <div class="apex-modal" id="apex-hist-modal">
+            <div class="modal-hdr">
+                <h3>📜 Game History</h3>
+                <button id="histModalClose" class="btn-secondary" style="padding:2px 8px;">×</button>
+            </div>
+            <div id="hist-table-wrap">
+              <table id="hist-table">
+                <thead><tr>
+                    <th>Date</th><th>Site</th><th>Color</th><th>Result</th>
+                    <th>Clock</th><th>FEN</th><th></th>
+                </tr></thead>
+                <tbody id="histBody"></tbody>
+              </table>
+            </div>
+            <div class="hist-controls">
+                <label style="font-size:.82em;color:#888;"><input type="checkbox" id="chkHistory" ${settings.enableHistory?"checked":""}> Recording</label>
+                <div style="display:flex;gap:6px;">
+                    <button id="btnExportPGN" style="background:#a6e3a122;color:#a6e3a1;border:1px solid #a6e3a144;padding:4px 10px;font-size:.8em;">Export PGN</button>
+                    <button id="btnClearHist" class="btn-danger" style="padding:4px 10px;font-size:.8em;">Delete All</button>
+                </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- FEN Tooltip -->
+        <div id="apex-fen-tooltip"></div>
+        `;
+
+        document.body.insertAdjacentHTML("beforeend", HTML);
+
+        // ── Cache UI references ──────────────────────────────────────
+        const $=id=>document.getElementById(id);
+        state.ui = {
+            panel:$("apex-panel"), header:$("apex-header"),
+            minBtn:$("apex-min-btn"), resetBtn:$("apex-reset-btn"),
+            liveOutput:$("apex-live"), moveResult:$("apex-bestmove"),
+            btnAnalyze:$("apex-btn-analyze"), btnStop:$("apex-btn-stop"),
+            copyFenBtn:$("apex-copyfen-btn"), btnClear:$("apex-btn-clear"),
+            delayDisplay:$("delayDisplay"),
+            selMode:$("selMode"), selMultiPV:$("selMultiPV"), selEvalSide:$("selEvalSide"),
+            inpDepth:$("inpDepth"), inpTime:$("inpTime"), inpContempt:$("inpContempt"),
+            inpSearch:$("inpSearch"),
+            chkAdaptive:$("chkAdaptive"), chkRun:$("chkRun"), chkMove:$("chkMove"),
+            chkPreAnalyze:$("chkPreAnalyze"), chkQueue:$("chkQueue"),
+            chkHideAfterMove:$("chkHideAfterMove"),
+            chkEvalBar:$("chkEvalBar"), chkWinProb:$("chkWinProb"),
+            chkOpening:$("chkOpening"), chkMoveQuality:$("chkMoveQuality"), chkSound:$("chkSound"),
+            chkPV:$("chkPV"), inpPVDepth:$("inpPVDepth"), inpPVDepthNum:$("inpPVDepthNum"),
+            chkPVNums:$("chkPVNums"), chkPVGrad:$("chkPVGrad"),
+            inpPVStart:$("inpPVStart"), inpPVEnd:$("inpPVEnd"),
+            pvSettings:$("pvSettings"), pvGradRow:$("pvGradRow"),
+            inpMin:$("inpMin"), inpMax:$("inpMax"),
+            chkDebug:$("chkDebug"), debugArea:$("debugArea"),
+            logSent:$("sentCommandOutput"), logRec:$("receivedMessageOutput"),
+            lblMaxDepth:$("lblMaxDepth"), healthRow:$("apex-health"),
+            custBtn:$("custBtn"), histBtn:$("histBtn"),
+            custModal:$("apex-cust-ov"), custModalClose:$("custModalClose"),
+            histModal:$("apex-hist-ov"), histModalClose:$("histModalClose"),
+            histBody:$("histBody"), btnClearHist:$("btnClearHist"), btnExportPGN:$("btnExportPGN"),
+            chkHistory:$("chkHistory"),
+            visType:$("visType"), visBoxOpts:$("visBoxOpts"),
+            visArrowOpts:$("visArrowOpts"), visOutlineOpts:$("visOutlineOpts"),
+            sliderH:$("sliderH"), sliderHNum:$("sliderHNum"),
+            sliderS:$("sliderS"), sliderSNum:$("sliderSNum"),
+            sliderL:$("sliderL"), sliderLNum:$("sliderLNum"),
+            colorPreview:$("colorPreview"),
+            inpR:$("inpR"), inpG:$("inpG"), inpB:$("inpB"), inpHex:$("inpHex"),
+            fenTooltip:$("apex-fen-tooltip"),
+            vtabMove:$("vtab-move"), vtabTheme:$("vtab-theme"),
+            vtabContentMove:$("vtab-content-move"), vtabContentTheme:$("vtab-content-theme"),
+            advToggle:$("advToggle"), advSect:$("advSect"),
+            visInnerOp:$("visInnerOp"), visInnerOpN:$("visInnerOpN"),
+            visOuterOp:$("visOuterOp"), visOuterOpN:$("visOuterOpN"),
+            visBias:$("visBias"), visBiasN:$("visBiasN"),
+            visArOp:$("visArOp"), visArOpN:$("visArOpN"),
+            visArW:$("visArW"), visArWN:$("visArWN"),
+            visOOp:$("visOOp"), visOOpN:$("visOOpN"),
+            visOW:$("visOW"), visOWN:$("visOWN"),
+            visOGlow:$("visOGlow"), visOGRad:$("visOGRad"), visOGRadN:$("visOGRadN"),
+            inpMenuOp:$("inpMenuOp"), inpMenuOpN:$("inpMenuOpN"),
+            colBg:$("colBg"), colTxt:$("colTxt"), colBorder:$("colBorder"), colPrim:$("colPrim"),
+            selMenuPos:$("selMenuPos"),
+            visDuration:$("visDuration"), visDurationText:$("visDurationText"),
+            rowFadeOut:$("rowFadeOut"), chkFadeOut:$("chkFadeOut"),
+        };
+
+        applyMenuPosition(); applyTheme(); updateEngineHealthUI();
+
+        // ── Set initial select values ───────────────────────────────
+        state.ui.selMode.value    = settings.engineMode;
+        state.ui.selMenuPos.value = settings.menuPosition;
+        if (state.ui.selMultiPV) state.ui.selMultiPV.value  = settings.multiPVCount||1;
+        if (state.ui.selEvalSide)state.ui.selEvalSide.value = settings.evalBarSide;
+        state.ui.visType.value    = settings.visualType;
+
+        // ── Minimize ────────────────────────────────────────────────
+        const toggleMin = ()=>{
+            const mini=state.ui.panel.classList.toggle("mini");
+            GM_setValue("apex_isMini",mini);
+            state.ui.minBtn.textContent = mini?"□":"─";
+        };
+        _miniToggleFn = toggleMin;
+        state.ui.minBtn.onclick = e=>{ e.stopPropagation(); toggleMin(); };
+        state.ui.panel.onclick  = e=>{ if(state.ui.panel.classList.contains("mini")) toggleMin(); };
+        if (isMini) state.ui.minBtn.textContent="□";
+
+        // ── Collapsible sections ────────────────────────────────────
+        document.querySelectorAll(".apex-sect-head").forEach(head=>{
+            head.onclick=()=>{
+                const id="sect-"+head.dataset.sect;
+                const body=document.getElementById(id); if(!body)return;
+                const isOpen=body.classList.toggle("open");
+                head.classList.toggle("open",isOpen);
+            };
+        });
+
+        // ── Buttons ──────────────────────────────────────────────────
+        state.ui.btnAnalyze.onclick  = ()=>analyze();
+        state.ui.btnStop.onclick     = ()=>{ state.isThinking=false; if(state.currentCloudRequest)try{state.currentCloudRequest.abort?.();}catch(e){} state.lastMoveResult="⏹ Stopped"; updateUI(); };
+        state.ui.copyFenBtn.onclick  = copyFEN;
+        state.ui.btnClear.onclick    = ()=>{ Visuals.clearAll(); PV.clear(); };
+        state.ui.resetBtn.onclick    = resetSettings;
+        state.ui.custBtn.onclick     = ()=>{ state.ui.custModal.style.display="flex"; updateVisTypeUI(); };
+        state.ui.custModalClose.onclick=()=>{ state.ui.custModal.style.display="none"; };
+        state.ui.histBtn.onclick     = ()=>{ renderHistory(); state.ui.histModal.style.display="flex"; };
+        state.ui.histModalClose.onclick=()=>{ state.ui.histModal.style.display="none"; };
+        state.ui.btnClearHist.onclick =()=>{ if(confirm("Delete all history?")){ state.history=[];GM_setValue("apex_history",[]);renderHistory(); } };
+        state.ui.btnExportPGN.onclick = exportPGN;
+        state.ui.custModal.onclick   = e=>{ if(e.target===state.ui.custModal)state.ui.custModal.style.display="none"; };
+        state.ui.histModal.onclick   = e=>{ if(e.target===state.ui.histModal)state.ui.histModal.style.display="none"; };
+
+        // ── Engine select ─────────────────────────────────────────────
+        state.ui.selMode.onchange = e=>{
+            saveSetting("engineMode",e.target.value);
+            state.isThinking=false;
+            if(settings.engineMode==="local")loadLocalEngine();
+            updateUI();
+        };
+        if(state.ui.selMultiPV) state.ui.selMultiPV.onchange=e=>{
+            saveSetting("multiPVCount",parseInt(e.target.value));
+            if(state.localEngine){state.localEngine.postMessage(`setoption name MultiPV value ${settings.multiPVCount}`);state.currentLocalMultiPV=settings.multiPVCount;}
+        };
+        if(state.ui.selEvalSide)state.ui.selEvalSide.onchange=e=>saveSetting("evalBarSide",e.target.value);
+        state.ui.selMenuPos.onchange=e=>{saveSetting("menuPosition",e.target.value);applyMenuPosition();};
+
+        // ── Bind helpers ─────────────────────────────────────────────
+        const bind=(el,key,type="val")=>{
+            if(!el)return;
+            el.addEventListener(type==="chk"?"change":"input",e=>{
+                const v=type==="chk"?e.target.checked:type==="num"?parseFloat(e.target.value):e.target.value;
+                saveSetting(key,v);
+                if(key==="autoMove"&&v)triggerAutoMove();
+                if(key==="autoQueue")toggleAutoQueue();
+                if(key==="showEvalBar"){if(v)EvalBar.create();else if(EvalBar.el)EvalBar.el.style.display="none";}
+                if(key==="enableSound"&&v)Sound.play("found");
+                if(["themeBg","themeText","themeBorder","themePrimary","menuOpacity"].includes(key))applyTheme();
+                if(key==="showPVArrows"){if(!v)PV.clear();else PV.update(state.currentPV);if(state.ui.pvSettings)state.ui.pvSettings.style.display=v?"block":"none";}
+                if(key==="pvCustomGradient"){if(state.ui.pvGradRow)state.ui.pvGradRow.style.display=v?"flex":"none";}
+                updateUI();
+            });
+        };
+
+        const bindSl=(rEl,nEl,key,isPct=false)=>{
+            if(!rEl||!nEl)return;
+            const upd=v=>{saveSetting(key,v);nEl.value=isPct?Math.round(v*100):v;if(key==="menuOpacity")applyTheme();if(state.currentBestMove){Visuals.removeByType("history");Visuals.add(state.currentBestMove,"history");}};
+            rEl.oninput=()=>upd(parseFloat(rEl.value));
+            nEl.oninput=()=>{ let v=parseFloat(nEl.value);if(isPct)v/=100;rEl.value=v;upd(v); };
+        };
+
+        // ── All binds ──────────────────────────────────────────────────
+        bind(state.ui.inpDepth,"depth","num"); bind(state.ui.inpTime,"maxThinkingTime","num");
+        bind(state.ui.inpContempt,"contempt","num"); bind(state.ui.inpSearch,"searchMoves");
+        bind(state.ui.chkRun,"autoRun","chk"); bind(state.ui.chkMove,"autoMove","chk");
+        bind(state.ui.chkQueue,"autoQueue","chk"); bind(state.ui.chkPreAnalyze,"preAnalyze","chk");
+        bind(state.ui.chkHideAfterMove,"hideAfterMove","chk"); bind(state.ui.chkAdaptive,"adaptiveDepth","chk");
+        bind(state.ui.chkPV,"showPVArrows","chk"); bind(state.ui.chkPVNums,"pvShowNumbers","chk");
+        bind(state.ui.chkPVGrad,"pvCustomGradient","chk");
+        bind(state.ui.inpPVStart,"pvStartColor"); bind(state.ui.inpPVEnd,"pvEndColor");
+        bind(state.ui.inpMin,"minDelay","num"); bind(state.ui.inpMax,"maxDelay","num");
+        bind(state.ui.chkEvalBar,"showEvalBar","chk"); bind(state.ui.chkWinProb,"showWinProb","chk");
+        bind(state.ui.chkOpening,"showOpeningName","chk"); bind(state.ui.chkMoveQuality,"showMoveQuality","chk");
+        bind(state.ui.chkSound,"enableSound","chk"); bind(state.ui.chkHistory,"enableHistory","chk");
+        bind(state.ui.chkDebug,"debugLogs","chk");
+        bind(state.ui.colBg,"themeBg"); bind(state.ui.colTxt,"themeText");
+        bind(state.ui.colBorder,"themeBorder"); bind(state.ui.colPrim,"themePrimary");
+        bind(state.ui.visOGlow,"visualOutlineGlow","chk");
+
+        bindSl(state.ui.inpPVDepth,state.ui.inpPVDepthNum,"pvDepth");
+        bindSl(state.ui.visInnerOp,state.ui.visInnerOpN,"innerOpacity",true);
+        bindSl(state.ui.visOuterOp,state.ui.visOuterOpN,"outerOpacity",true);
+        bindSl(state.ui.visBias,state.ui.visBiasN,"gradientBias");
+        bindSl(state.ui.visArOp,state.ui.visArOpN,"arrowOpacity",true);
+        bindSl(state.ui.visArW,state.ui.visArWN,"arrowWidth");
+        bindSl(state.ui.visOOp,state.ui.visOOpN,"visualOutlineOpacity",true);
+        bindSl(state.ui.visOW,state.ui.visOWN,"visualOutlineWidth");
+        bindSl(state.ui.visOGRad,state.ui.visOGRadN,"visualOutlineGlowRadius");
+        bindSl(state.ui.inpMenuOp,state.ui.inpMenuOpN,"menuOpacity",true);
+
+        // ── PV depth sync (already bound above via bindSl in All binds) ──
+
+        // ── Color sliders ─────────────────────────────────────────────
+        [state.ui.sliderH,state.ui.sliderS,state.ui.sliderL].forEach(el=>{
+            if(!el)return;
+            el.oninput=()=>{ state.h=+state.ui.sliderH.value;state.s=+state.ui.sliderS.value;state.l=+state.ui.sliderL.value;syncColor(); };
+        });
+        [state.ui.sliderHNum,state.ui.sliderSNum,state.ui.sliderLNum].forEach((el,i)=>{
+            if(!el)return;
+            el.oninput=()=>{
+                const vals=[+state.ui.sliderHNum.value,+state.ui.sliderSNum.value,+state.ui.sliderLNum.value];
+                state.h=vals[0];state.s=vals[1];state.l=vals[2];
+                [state.ui.sliderH,state.ui.sliderS,state.ui.sliderL].forEach((s,j)=>{if(s)s.value=vals[j];});
+                syncColor();
+            };
+        });
+        if(state.ui.inpHex) state.ui.inpHex.onchange = e=>{
+            if(/^#[0-9A-F]{6}$/i.test(e.target.value)){
+                const rgb=hexToRgb(e.target.value),hsl=rgbToHsl(rgb.r,rgb.g,rgb.b);
+                state.h=hsl.h;state.s=hsl.s;state.l=hsl.l;syncColor();
+            }
+        };
+        // RGB inputs → sync color
+        const syncFromRGB=()=>{
+            const r=parseInt(state.ui.inpR?.value||0),g=parseInt(state.ui.inpG?.value||0),b=parseInt(state.ui.inpB?.value||0);
+            if(isNaN(r)||isNaN(g)||isNaN(b))return;
+            const hsl=rgbToHsl(r,g,b);state.h=hsl.h;state.s=hsl.s;state.l=hsl.l;syncColor();
+        };
+        if(state.ui.inpR)state.ui.inpR.oninput=syncFromRGB;
+        if(state.ui.inpG)state.ui.inpG.oninput=syncFromRGB;
+        if(state.ui.inpB)state.ui.inpB.oninput=syncFromRGB;
+        // initialise hex / rgb fields
+        const initRGB=hexToRgb(settings.highlightColor);
+        if(state.ui.inpR){state.ui.inpR.value=initRGB.r;state.ui.inpG.value=initRGB.g;state.ui.inpB.value=initRGB.b;}
+        if(state.ui.inpHex)state.ui.inpHex.value=settings.highlightColor.toUpperCase();
+
+        // ── Visual type ───────────────────────────────────────────────
+        const updateVisTypeUI=()=>{
+            state.ui.visBoxOpts.style.display    = settings.visualType==="boxes"  ?"block":"none";
+            state.ui.visArrowOpts.style.display  = settings.visualType==="arrow"  ?"block":"none";
+            state.ui.visOutlineOpts.style.display= settings.visualType==="outline"?"block":"none";
+        };
+        updateVisTypeUI();
+        state.ui.visType.onchange=e=>{
+            saveSetting("visualType",e.target.value);updateVisTypeUI();
+            Visuals.removeByType("history");if(state.currentBestMove)Visuals.add(state.currentBestMove,"history");
+        };
+
+        // ── Duration slider ───────────────────────────────────────────
+        const s2sec=v=>{ if(v<=0)return -1;if(v>=100)return 0;return Math.round((59.9*Math.pow((v-1)/98,2)+0.1)*10)/10; };
+        const sec2s=s=>{ if(s===-1)return 0;if(s===0)return 100;return Math.round(Math.sqrt((s-.1)/59.9)*98)+1; };
+        const {visDuration,visDurationText,rowFadeOut,chkFadeOut}=state.ui;
+        visDuration.value=sec2s(settings.visualDuration);
+        const updateDur=()=>{
+            const v=parseInt(visDuration.value);
+            if(v>=100){visDurationText.innerText="Forever";rowFadeOut.style.display="none";saveSetting("visualDuration",0);}
+            else if(v<=0){visDurationText.innerText="Off";rowFadeOut.style.display="none";saveSetting("visualDuration",-1);}
+            else{const s=s2sec(v);visDurationText.innerText=s.toFixed(1)+"s";rowFadeOut.style.display="flex";saveSetting("visualDuration",s);}
+        };
+        visDuration.oninput=updateDur; updateDur();
+        chkFadeOut.onchange=e=>saveSetting("visualFadeOut",e.target.checked);
+
+        // ── Modal tabs ────────────────────────────────────────────────
+        state.ui.vtabMove.onclick =()=>{ state.ui.vtabMove.classList.add("active");state.ui.vtabTheme.classList.remove("active");state.ui.vtabContentMove.style.display="block";state.ui.vtabContentTheme.style.display="none"; };
+        state.ui.vtabTheme.onclick=()=>{ state.ui.vtabTheme.classList.add("active");state.ui.vtabMove.classList.remove("active");state.ui.vtabContentTheme.style.display="block";state.ui.vtabContentMove.style.display="none"; };
+
+        // ── Advanced toggle ───────────────────────────────────────────
+        state.ui.advToggle.onclick=()=>{
+            const o=state.ui.advSect.style.display==="none";
+            state.ui.advSect.style.display=o?"flex":"none";
+            state.ui.advToggle.innerText=o?"▲ Advanced Options":"▼ Advanced Options";
+            if(o)state.ui.advSect.style.flexDirection="column";
+        };
+
+        // ── Theme presets ─────────────────────────────────────────────
+        const preset=t=>{ Object.entries(t).forEach(([k,v])=>{saveSetting(k,v);const m={themeBg:"colBg",themeText:"colTxt",themeBorder:"colBorder",themePrimary:"colPrim"};if(state.ui[m[k]])state.ui[m[k]].value=v;}); applyTheme(); };
+        $("tp-catppuccin").onclick=()=>preset({themeBg:"#1e1e2e",themeText:"#cdd6f4",themeBorder:"#313244",themePrimary:"#a6e3a1"});
+        $("tp-dark").onclick      =()=>preset({themeBg:"#111",   themeText:"#eee",   themeBorder:"#333",   themePrimary:"#81b64c"});
+        $("tp-light").onclick     =()=>preset({themeBg:"#f5f5f5",themeText:"#222",   themeBorder:"#ccc",   themePrimary:"#388e3c"});
+        $("tp-ocean").onclick     =()=>preset({themeBg:"#0a1628",themeText:"#b8d4f0",themeBorder:"#1a3248",themePrimary:"#40c4ff"});
+
+        // ── Drag ──────────────────────────────────────────────────────
+        state.ui.header.onmousedown=e=>{
+            if(["apex-min-btn","apex-reset-btn","apex-hbtn"].some(c=>e.target.id===c||e.target.classList.contains(c)))return;
+            if(state.ui.panel.classList.contains("mini"))return;
+            if(settings.menuPosition!=="custom"){saveSetting("menuPosition","custom");if(state.ui.selMenuPos)state.ui.selMenuPos.value="custom";}
+            e.preventDefault();
+            const sx=e.clientX-state.ui.panel.offsetLeft, sy=e.clientY-state.ui.panel.offsetTop;
+            const mv=mv2=>{
+                let x=Math.max(0,Math.min(mv2.clientX-sx,window.innerWidth-state.ui.panel.offsetWidth));
+                let y=Math.max(0,Math.min(mv2.clientY-sy,window.innerHeight-state.ui.panel.offsetHeight));
+                state.ui.panel.style.left=x+"px";state.ui.panel.style.top=y+"px";
+                state.ui.panel.style.right="auto";state.ui.panel.style.bottom="auto";
+                GM_setValue("apex_pX",x);GM_setValue("apex_pY",y);
+            };
+            document.addEventListener("mousemove",mv);
+            document.onmouseup=()=>document.removeEventListener("mousemove",mv);
+        };
+
+        // ── Resize observer ───────────────────────────────────────────
+        new ResizeObserver(()=>{
+            if(!state.ui.panel.classList.contains("mini")){
+                GM_setValue("apex_panelW",state.ui.panel.style.width||state.ui.panel.offsetWidth+"px");
+                GM_setValue("apex_panelH",state.ui.panel.style.height||state.ui.panel.offsetHeight+"px");
+            }
+        }).observe(state.ui.panel);
+    }
+
+    // ─── Reset settings ──────────────────────────────────────────────
+    function resetSettings() {
+        const mode=settings.engineMode;
+        Object.assign(settings,DEFAULT_SETTINGS);
+        settings.engineMode=mode;
+        Object.keys(DEFAULT_SETTINGS).forEach(k=>{ if(k!=="engineMode")saveSetting(k,DEFAULT_SETTINGS[k]); });
+        saveSetting("engineMode",mode);
+        const hsl=rgbToHsl(...Object.values(hexToRgb(settings.highlightColor)));
+        state.h=hsl.h;state.s=hsl.s;state.l=hsl.l;
+        toggleAutoQueue(); createUI(); applyMenuPosition();
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  §21  UPDATE UI
+    // ═══════════════════════════════════════════════════════════════════
+
+    function updateUI() {
+        if (!state.ui.panel) return;
+        // Mode classes
+        document.body.classList.remove("mode-cloud","mode-local","mode-sf18","mode-sf17","mode-lichess","mode-auto");
+        const mode=settings.engineMode;
+        document.body.classList.add(`mode-${mode}`);
+        document.body.classList.add(["sf17","lichess"].includes(mode)?"mode-cloud":mode==="local"?"mode-local":"mode-cloud");
+
+        // Max depth label
+        const maxD=mode==="local"?25:mode==="sf17"?15:mode==="lichess"?60:18;
+        if(state.ui.lblMaxDepth)state.ui.lblMaxDepth.innerText=maxD;
+        if(state.ui.inpDepth)   state.ui.inpDepth.max=maxD;
+
+        // Dynamic row visibility handled by CSS body.mode-* classes
+        // (show-cloud and show-local rows are hidden/shown by CSS)
+
+        // Contempt row visibility
+        const contemptRow = state.ui.inpContempt?.closest('.row');
+        if (contemptRow) contemptRow.style.display = mode === "local" ? "flex" : "none";
+
+        // Analyze button state
+        if(state.ui.btnAnalyze)state.ui.btnAnalyze.disabled=state.isThinking;
+        if(state.ui.btnAnalyze){
+            state.ui.btnAnalyze.style.animation=state.isThinking?"apexPulse .8s infinite":"none";
+            state.ui.btnAnalyze.textContent=state.isThinking?"⏳ Thinking…":"⚡ Analyze";
+        }
+
+        // Results
+        if(state.ui.moveResult)state.ui.moveResult.innerHTML=state.lastMoveResult;
+        if(state.ui.liveOutput)state.ui.liveOutput.innerHTML=state.lastLiveResult;
+
+        // Delay display
+        if(state.ui.delayDisplay)state.ui.delayDisplay.innerText=state.calculatedDelay>0?`Delay: ${state.calculatedDelay}s`:"";
+
+        // PV settings visibility
+        if(state.ui.pvSettings)state.ui.pvSettings.style.display=settings.showPVArrows?"block":"none";
+        if(state.ui.pvGradRow) state.ui.pvGradRow.style.display=settings.pvCustomGradient?"flex":"none";
+
+        // Debug
+        if(state.ui.debugArea)state.ui.debugArea.style.display=settings.debugLogs?"block":"none";
+        if(state.ui.logSent)  state.ui.logSent.innerText=state.lastPayload;
+        if(state.ui.logRec)   state.ui.logRec.innerText=state.lastResponse;
+
+        // Depth sync (don't override while focused)
+        if(state.ui.inpDepth&&document.activeElement!==state.ui.inpDepth)state.ui.inpDepth.value=settings.depth;
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  §22  PANEL BOUNDS
+    // ═══════════════════════════════════════════════════════════════════
+
+    (function enforceBounds() {
+        if(state.ui.panel&&!state.ui.panel.classList.contains("mini")){
+            const r=state.ui.panel.getBoundingClientRect(),wW=window.innerWidth,wH=window.innerHeight;
+            if(r.right >wW)state.ui.panel.style.width =(wW-r.left)+"px";
+            if(r.bottom>wH)state.ui.panel.style.height=(wH-r.top) +"px";
+            if(r.left  < 0)state.ui.panel.style.left  ="0px";
+            if(r.top   < 0)state.ui.panel.style.top   ="0px";
+        }
+        requestAnimationFrame(enforceBounds);
+    })();
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  §23  MAIN LOOP
+    // ═══════════════════════════════════════════════════════════════════
+
+    function mainLoop() {
+        if (!state.ui.panel) createUI();
+
+        const pa=BoardAPI.getPlayingAs?.();
+        if(pa===1||pa===2) state.playingAs=pa;
+
+        if(!settings.autoRun){ updateUI(); checkForGameOver(); return; }
+
+        const rawFEN=BoardAPI.getFEN?.();
+        if(!rawFEN){ updateUI(); checkForGameOver(); return; }
+        const clean=sanitizeFEN(rawFEN);
+
+        // Opening detection
+        if(clean!==state.lastSeenFEN){
+            const op=detectOpening(clean);
+            if(op)state.openingName=op;
+        }
+
+        // Detect FEN change (a move was made by either side)
+        const fenChanged = !!state.lastSeenFEN && clean !== state.lastSeenFEN;
+        if (fenChanged) {
+            state._moveFired = false;
+            Visuals.removeByType("analysis");
+            PV.clear();
+            if (settings.hideAfterMove) Visuals.clearAll();
+
+            // If the board changed while we were thinking about the OLD position,
+            // abort so we don't fire a stale move or show wrong eval.
+            if (state.isThinking && !state._isPreAnalysis) {
+                state.isThinking     = false;
+                state._isPreAnalysis = false;
+                state.lastSanitizedBoardFEN = ""; // force re-analyze on next tick
+                if (state._watchdogTimer) { clearTimeout(state._watchdogTimer); state._watchdogTimer = null; }
+                try { state.currentCloudRequest?.abort?.(); } catch(e) {}
+                if (state.localEngine) state.localEngine.postMessage("stop");
+            }
+
+            // Puzzle: when a new puzzle loads (piece count changes drastically),
+            // reset eval history and quality tracking so grades are fresh.
+            if (SITE === "chesscom" && ChesscomAdapter.isPuzzle()) {
+                state.prevEvalCP  = null;
+                state.prevWasMate = false;
+                state.evalHistory = [];
+                state.lastMoveQuality = null;
+            }
+        }
+        state.lastSeenFEN = clean;
+
+        // For Lichess: prefer server-confirmed WS turn state
+        const isTurn = (SITE === "lichess" && _wsMyColor !== null)
+            ? _wsIsMyTurn
+            : (BoardAPI.isItMyTurn?.() ?? false);
+
+        // ── Main analysis logic ──────────────────────────────────────────
+        const isNewPos = (clean !== state.lastSanitizedBoardFEN) && !state.isThinking;
+
+        if (isTurn) {
+            // ── OUR TURN ─────────────────────────────────────────────────
+            //
+            // If pre-analysis is still running, abort it so we can start
+            // real analysis for our position immediately.
+            if (state.isThinking && state._isPreAnalysis) {
+                state.isThinking    = false;
+                state._isPreAnalysis = false;
+                // Cancel any in-flight cloud request
+                try { state.currentCloudRequest?.abort?.(); } catch(e) {}
+                // Tell local engine to stop
+                if (state.localEngine) state.localEngine.postMessage("stop");
+            }
+
+            const isOurNewPos = (clean !== state.lastSanitizedBoardFEN) && !state.isThinking;
+
+            if (isOurNewPos) {
+                state._moveFired = false;
+                // Reuse pre-analysis only if FEN matches AND it was for this exact position
+                if (clean === state.preAnalysisFEN && state.preAnalysisBestMove) {
+                    // Promote pre-analysis result to current best move
+                    state.currentBestMove = state.preAnalysisBestMove;
+                    state.currentPV       = state.preAnalysisPV || [state.preAnalysisBestMove];
+                    state.preAnalysisBestMove = null;
+                    Visuals.add(state.currentBestMove, "history");
+                    state.lastSanitizedBoardFEN = clean;
+                    PV.update(state.currentPV);
+                    if (settings.autoMove) triggerAutoMove();
+                } else {
+                    // No valid pre-analysis — clear stale data and start fresh
+                    state.currentBestMove     = null;
+                    state.preAnalysisBestMove = null;
+                    analyze(getAdaptiveDepth());
+                }
+            } else if (!state.isThinking && settings.autoMove && !state._moveFired) {
+                if (state.currentBestMove && clean === state.lastSanitizedBoardFEN) {
+                    triggerAutoMove();
+                } else if (!state.currentBestMove && !state.isThinking) {
+                    // WS race: turn arrived after loop — kick off analysis
+                    analyze(getAdaptiveDepth());
+                }
+            }
+        } else {
+            // ── OPPONENT'S TURN ──────────────────────────────────────────
+            state._moveFired = false;
+
+            // Only pre-analyze if not already thinking about this position
+            if (settings.preAnalyze && !state.isThinking && clean !== state.preAnalysisFEN) {
+                state.preAnalysisFEN = clean;
+                // Use fenOverride — keeps lastSanitizedBoardFEN pointing to our last position
+                analyze(getAdaptiveDepth(), clean, false);
+            }
+        }
+
+
+        checkForGameOver();
+        updateUI();
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  §24  INIT
+    // ═══════════════════════════════════════════════════════════════════
+
+    loadSettings();
+    createUI();
+    setInterval(mainLoop, LOOP_MS);
+    if (SITE === "lichess") setInterval(updateEngineHealthUI, 1000);
+    if(settings.engineMode==="local") loadLocalEngine();
+    if(settings.showEvalBar) setTimeout(()=>{ EvalBar.create(); EvalBar.update(0,null); }, 700);
+    toggleAutoQueue();
+    updateEngineHealthUI();
+
+    console.log(`♟️ APEX Chess Engine v${VERSION} — ${state.siteLabel} mode`);
+    console.log("Engines: SF18 Cloud → SF17 Cloud → Lichess DB → SF10 Local (Auto-Cascade)");
+    console.log("Alt+A=analyze | Alt+M=mini | Alt+H=hide | Alt+E=evalbar | Alt+S=sound | Alt+P=PV | Alt+F=FEN | Alt+X=reset");
+
+})();
